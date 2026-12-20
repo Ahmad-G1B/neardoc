@@ -47,13 +47,14 @@ public final class MainActivity extends AppCompatActivity {
     private TextView pairedBanner;
     private TextView status;
     private Button sendFilesButton;
+    private LinearLayout transferControlsRow;
     private Button pauseTransferButton;
     private Button stopTransferButton;
     private Button receiveNowButton;
     private Button sendClipButton;
     private Button getClipButton;
-    private Button checkConnectionButton;
-    private Button unpairButton;
+    private View checkConnectionRow;
+    private View unpairRow;
 
     private ActivityResultLauncher<ScanOptions> qrScanner;
     private ActivityResultLauncher<String[]> filePicker;
@@ -217,10 +218,9 @@ public final class MainActivity extends AppCompatActivity {
         uploadCancelled = false;
         PairingClient.resetTransferControls();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        setButtonEnabled(sendFilesButton, false);
+        setViewEnabled(sendFilesButton, false);
         pauseTransferButton.setText("Pause");
-        setButtonEnabled(pauseTransferButton, true);
-        setButtonEnabled(stopTransferButton, true);
+        transferControlsRow.setVisibility(View.VISIBLE);
         sendNextFile(mac, uris, 0);
     }
 
@@ -231,8 +231,7 @@ public final class MainActivity extends AppCompatActivity {
             PairingClient.resetTransferControls();
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             pauseTransferButton.setText("Pause");
-            setButtonEnabled(pauseTransferButton, false);
-            setButtonEnabled(stopTransferButton, false);
+            transferControlsRow.setVisibility(View.GONE);
             refreshPairedState();
             return;
         }
@@ -262,7 +261,7 @@ public final class MainActivity extends AppCompatActivity {
 
     private View createView() {
         boolean dark = isDarkMode();
-        int bgColor = col("#0E0E10", "#F2F2F7");
+        int bgColor = col("#000000", "#F2F2F7");
         getWindow().setStatusBarColor(bgColor);
         getWindow().setNavigationBarColor(bgColor);
         WindowInsetsControllerCompat insetsCtrl = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
@@ -278,42 +277,33 @@ public final class MainActivity extends AppCompatActivity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18), dp(20), dp(18), dp(28));
+        root.setPadding(dp(18), dp(18), dp(18), dp(28));
         root.setBackgroundColor(bgColor);
         scroll.addView(root);
 
-        // Hero Header
+        // Compact Hero Header with inline Pair QR pill
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
 
         ImageView icon = new ImageView(this);
         icon.setImageResource(R.drawable.ic_neardoc);
-        icon.setBackground(roundedRect(col("#1C1C1E", "#FFFFFF"), col("#2C2C2E", "#E5E5EA"), 14));
-        icon.setPadding(dp(9), dp(9), dp(9), dp(9));
-        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        icon.setBackground(solidRounded(col("#17171B", "#FFFFFF"), 14));
+        icon.setPadding(dp(8), dp(8), dp(8), dp(8));
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(44), dp(44));
         iconLp.rightMargin = dp(12);
         header.addView(icon, iconLp);
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
-        TextView title = text("NearDoc", 25, col("#FAFAFA", "#111827"));
+        TextView title = text("NearDoc", 23, col("#FFFFFF", "#111827"));
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        TextView subtitle = text("Private Mac ↔ Android companion", 13, col("#9CA3AF", "#6B7280"));
+        pairedBanner = text("● Not paired", 12.5f, col("#8E8E93", "#6B7280"));
         titleCol.addView(title);
-        titleCol.addView(subtitle);
-        header.addView(titleCol);
-        root.addView(header, fullWidthParams(0));
+        titleCol.addView(pairedBanner);
+        header.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1f));
 
-        // Live Pairing Status Pill Card
-        pairedBanner = text("Not paired with a Mac yet", 13.5f, col("#E4E4E7", "#1F2937"));
-        pairedBanner.setPadding(dp(16), dp(13), dp(16), dp(13));
-        pairedBanner.setLineSpacing(dp(2), 1.0f);
-        root.addView(pairedBanner, fullWidthParams(16));
-
-        // Primary CTA
-        int accentBlue = col("#0A84FF", "#007AFF");
-        Button scan = styledButton("Scan NearDoc QR on Mac", accentBlue, accentBlue, Color.WHITE, v -> {
+        Button scanPill = pillButton("Pair QR", col("#1C2A44", "#E8F0FE"), col("#60A5FA", "#1D4ED8"), 18, v -> {
             ScanOptions options = new ScanOptions();
             options.setDesiredBarcodeFormats(ScanOptions.QR_CODE);
             options.setPrompt("Scan the QR shown in NearDoc on your Mac");
@@ -321,42 +311,81 @@ public final class MainActivity extends AppCompatActivity {
             options.setOrientationLocked(false);
             qrScanner.launch(options);
         });
-        scan.setTypeface(Typeface.DEFAULT_BOLD);
-        root.addView(scan, fullWidthParams(12));
+        scanPill.setMinimumHeight(dp(36));
+        scanPill.setPadding(dp(16), dp(6), dp(16), dp(6));
+        scanPill.setTextSize(13);
+        scanPill.setTypeface(Typeface.DEFAULT_BOLD);
+        header.addView(scanPill);
+        root.addView(header, fullWidthParams(0));
 
-        // Recessed Status Strip
-        status = text("Ready. Pair with QR to enable Wi-Fi file transfer and clipboard sync.", 13, col("#D4D4D8", "#374151"));
-        status.setPadding(dp(14), dp(11), dp(14), dp(11));
-        status.setBackground(roundedRect(col("#151518", "#FFFFFF"), col("#26262C", "#E5E7EB"), 12));
-        root.addView(status, fullWidthParams(10));
+        // Hero Action Card (borderless One UI surface)
+        LinearLayout heroCard = makeSurfaceCard(16);
 
-        // Card 1: Wi-Fi File Transfer
-        int sectionHeaderColor = col("#9CA3AF", "#6B7280");
-        LinearLayout transferCard = makeCard("Wi-Fi File Transfer", sectionHeaderColor);
-        sendFilesButton = styledButton("Send File(s) to Mac", col("#2C2C2E", "#111827"), col("#3A3A3C", "#111827"), Color.WHITE,
-            v -> filePicker.launch(new String[]{"*/*"}));
+        sendFilesButton = pillButton("Send File(s) to Mac", col("#2F7CF6", "#007AFF"), Color.WHITE, 15, v ->
+            filePicker.launch(new String[]{"*/*"}));
+        sendFilesButton.setMinimumHeight(dp(50));
+        sendFilesButton.setTextSize(15.5f);
         sendFilesButton.setTypeface(Typeface.DEFAULT_BOLD);
-        transferCard.addView(sendFilesButton, fullWidthParams(4));
+        heroCard.addView(sendFilesButton, fullWidthParams(0));
 
-        pauseTransferButton = secondaryButton("Pause", v -> {
+        // Active transfer controls (only visible while sending)
+        pauseTransferButton = tileButton("Pause", v -> {
             if (!uploadInFlight) return;
             boolean nextPaused = !PairingClient.isTransferPaused();
             PairingClient.setTransferPaused(nextPaused);
             pauseTransferButton.setText(nextPaused ? "Resume" : "Pause");
             if (!nextPaused) showStatus("Resuming transfer…");
         });
-        setButtonEnabled(pauseTransferButton, false);
-
-        stopTransferButton = dangerButton("Stop", v -> {
+        stopTransferButton = pillButton("Stop", col("#2E1A1E", "#FEE2E2"), col("#FF6961", "#DC2626"), 13, v -> {
             if (!uploadInFlight) return;
             uploadCancelled = true;
             PairingClient.cancelActiveTransfer();
             showStatus("Stopping transfer…");
         });
-        setButtonEnabled(stopTransferButton, false);
-        transferCard.addView(twoColumnRow(pauseTransferButton, stopTransferButton), fullWidthParams(8));
+        transferControlsRow = twoColumnRow(pauseTransferButton, stopTransferButton);
+        transferControlsRow.setVisibility(View.GONE);
+        heroCard.addView(transferControlsRow, fullWidthParams(10));
 
-        receiveNowButton = secondaryButton("Receive Pending Files & Clipboard", v -> {
+        sendClipButton = tileButton("Send Clipboard", v -> {
+            PairingClient.PairedMac mac = PairingClient.loadPaired(this);
+            if (mac == null) { showStatus("Pair with your Mac first."); return; }
+            String clip = readFromClipboard();
+            if (clip != null && !clip.isEmpty()) {
+                showStatus("Sending clipboard to " + mac.macName + "…");
+                PairingClient.pushClipboard(mac, clip, (ok, msg) -> runOnUiThread(() -> {
+                    showStatus(msg);
+                    LocalLog.add(this, msg);
+                }));
+                return;
+            }
+            Uri clipUri = readUriFromClipboard();
+            if (clipUri != null) {
+                showStatus("Clipboard has an image/file — sending it to " + mac.macName + "…");
+                sendSelectedFiles(mac, java.util.Collections.singletonList(clipUri));
+                return;
+            }
+            showStatus("Phone clipboard has no text or image to send.");
+        });
+
+        getClipButton = tileButton("Get Clipboard", v -> {
+            PairingClient.PairedMac mac = PairingClient.loadPaired(this);
+            if (mac == null) { showStatus("Pair with your Mac first."); return; }
+            showStatus("Fetching clipboard from " + mac.macName + "…");
+            PairingClient.pullClipboard(mac, (ok, textOrErr) -> runOnUiThread(() -> {
+                if (ok) {
+                    copyToClipboard(textOrErr);
+                    String msg = "Copied Mac clipboard (" + textOrErr.length() + " chars).";
+                    showStatus(msg);
+                    LocalLog.add(this, msg);
+                } else {
+                    showStatus(textOrErr);
+                    LocalLog.add(this, textOrErr);
+                }
+            }));
+        });
+        heroCard.addView(twoColumnRow(sendClipButton, getClipButton), fullWidthParams(10));
+
+        receiveNowButton = tileButton("Receive Pending from Mac", v -> {
             PairingClient.PairedMac mac = PairingClient.loadPaired(this);
             if (mac == null) { showStatus("Pair with your Mac first."); return; }
             showStatus("Checking " + mac.macName + " for queued items…");
@@ -387,54 +416,24 @@ public final class MainActivity extends AppCompatActivity {
                 }
             });
         });
-        transferCard.addView(receiveNowButton, fullWidthParams(8));
-        root.addView(transferCard, fullWidthParams(14));
+        heroCard.addView(receiveNowButton, fullWidthParams(10));
+        root.addView(heroCard, fullWidthParams(18));
 
-        // Card 2: Clipboard Sync
-        LinearLayout clipCard = makeCard("Clipboard Sync", sectionHeaderColor);
-        sendClipButton = secondaryButton("Send to Mac", v -> {
-            PairingClient.PairedMac mac = PairingClient.loadPaired(this);
-            if (mac == null) { showStatus("Pair with your Mac first."); return; }
-            String clip = readFromClipboard();
-            if (clip != null && !clip.isEmpty()) {
-                showStatus("Sending clipboard to " + mac.macName + "…");
-                PairingClient.pushClipboard(mac, clip, (ok, msg) -> runOnUiThread(() -> {
-                    showStatus(msg);
-                    LocalLog.add(this, msg);
-                }));
-                return;
-            }
-            Uri clipUri = readUriFromClipboard();
-            if (clipUri != null) {
-                showStatus("Clipboard has an image/file — sending it to " + mac.macName + "…");
-                sendSelectedFiles(mac, java.util.Collections.singletonList(clipUri));
-                return;
-            }
-            showStatus("Phone clipboard has no text or image to send.");
-        });
+        // Understated Live Status Line
+        status = text("Ready. Tap Pair QR to connect with your Mac.", 12.5f, col("#8E8E93", "#6B7280"));
+        status.setPadding(dp(8), dp(10), dp(8), dp(4));
+        root.addView(status, fullWidthParams(0));
 
-        getClipButton = secondaryButton("Get from Mac", v -> {
-            PairingClient.PairedMac mac = PairingClient.loadPaired(this);
-            if (mac == null) { showStatus("Pair with your Mac first."); return; }
-            showStatus("Fetching clipboard from " + mac.macName + "…");
-            PairingClient.pullClipboard(mac, (ok, textOrErr) -> runOnUiThread(() -> {
-                if (ok) {
-                    copyToClipboard(textOrErr);
-                    String msg = "Copied Mac clipboard (" + textOrErr.length() + " chars).";
-                    showStatus(msg);
-                    LocalLog.add(this, msg);
-                } else {
-                    showStatus(textOrErr);
-                    LocalLog.add(this, textOrErr);
-                }
-            }));
-        });
-        clipCard.addView(twoColumnRow(sendClipButton, getClipButton), fullWidthParams(4));
-        root.addView(clipCard, fullWidthParams(12));
+        // One UI / iOS Grouped Settings Card
+        TextView toolsHeader = text("CONNECTION & TOOLS", 11.5f, col("#8E8E93", "#6B7280"));
+        toolsHeader.setTypeface(Typeface.DEFAULT_BOLD);
+        toolsHeader.setPadding(dp(10), dp(14), dp(10), dp(6));
+        root.addView(toolsHeader, fullWidthParams(0));
 
-        // Card 3: Connection & Device Tools
-        LinearLayout toolsCard = makeCard("Connection & Device Tools", sectionHeaderColor);
-        checkConnectionButton = secondaryButton("Check Connection", v -> {
+        LinearLayout settingsCard = makeSurfaceCard(0);
+        settingsCard.setPadding(0, dp(4), 0, dp(4));
+
+        checkConnectionRow = settingsRow("Check Mac Connection", col("#F4F4F5", "#111827"), true, v -> {
             PairingClient.PairedMac mac = PairingClient.loadPaired(this);
             if (mac == null) { showStatus("Pair with your Mac first."); return; }
             showStatus("Pinging " + mac.macName + "…");
@@ -443,22 +442,16 @@ public final class MainActivity extends AppCompatActivity {
                 LocalLog.add(this, msg);
             }));
         });
+        settingsCard.addView(checkConnectionRow);
+        settingsCard.addView(hairlineDivider());
 
-        unpairButton = dangerButton("Unpair Mac", v -> {
-            PairingClient.clearPaired(this);
-            refreshPairedState();
-            showStatus("Unpaired. Scan a new QR code on your Mac to reconnect.");
-            LocalLog.add(this, "Unpaired from Mac");
-        });
-        toolsCard.addView(twoColumnRow(checkConnectionButton, unpairButton), fullWidthParams(4));
-
-        Button notifAccess = secondaryButton("Enable Notification Sync to Mac", v -> {
+        settingsCard.addView(settingsRow("Notification Sync to Mac", col("#F4F4F5", "#111827"), true, v -> {
             try { startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)); }
             catch (Exception error) { showStatus("Could not open Notification access settings."); }
-        });
-        toolsCard.addView(notifAccess, fullWidthParams(8));
+        }));
+        settingsCard.addView(hairlineDivider());
 
-        Button batterySettings = secondaryButton("Keep Wi-Fi Alive (Battery Settings)", v -> {
+        settingsCard.addView(settingsRow("Keep Wi-Fi Alive (Battery)", col("#F4F4F5", "#111827"), true, v -> {
             try {
                 Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.fromParts("package", getPackageName(), null));
@@ -466,21 +459,30 @@ public final class MainActivity extends AppCompatActivity {
             } catch (Exception error) {
                 showStatus("Could not open NearDoc battery settings.");
             }
-        });
-        toolsCard.addView(batterySettings, fullWidthParams(8));
+        }));
+        settingsCard.addView(hairlineDivider());
 
-        Button developer = secondaryButton("Developer Options", v -> {
+        settingsCard.addView(settingsRow("Developer Options (USB)", col("#F4F4F5", "#111827"), true, v -> {
             try { startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)); }
             catch (Exception error) { showStatus("Could not open Developer options."); }
-        });
+        }));
+        settingsCard.addView(hairlineDivider());
 
-        Button logs = secondaryButton("Diagnostic Log", v -> new AlertDialog.Builder(this)
+        settingsCard.addView(settingsRow("Diagnostic Log", col("#F4F4F5", "#111827"), true, v -> new AlertDialog.Builder(this)
             .setTitle("NearDoc Log")
             .setMessage(LocalLog.read(this))
             .setPositiveButton("Close", null)
-            .show());
-        toolsCard.addView(twoColumnRow(developer, logs), fullWidthParams(8));
-        root.addView(toolsCard, fullWidthParams(12));
+            .show()));
+        settingsCard.addView(hairlineDivider());
+
+        unpairRow = settingsRow("Unpair Mac", col("#FF6961", "#DC2626"), false, v -> {
+            PairingClient.clearPaired(this);
+            refreshPairedState();
+            showStatus("Unpaired. Tap Pair QR to reconnect.");
+            LocalLog.add(this, "Unpaired from Mac");
+        });
+        settingsCard.addView(unpairRow);
+        root.addView(settingsCard, fullWidthParams(0));
 
         return scroll;
     }
@@ -488,21 +490,19 @@ public final class MainActivity extends AppCompatActivity {
     private void refreshPairedState() {
         PairingClient.PairedMac mac = PairingClient.loadPaired(this);
         boolean paired = mac != null;
-        setButtonEnabled(sendFilesButton, paired);
-        setButtonEnabled(receiveNowButton, paired);
-        setButtonEnabled(sendClipButton, paired);
-        setButtonEnabled(getClipButton, paired);
-        setButtonEnabled(checkConnectionButton, paired);
-        setButtonEnabled(unpairButton, paired);
+        setViewEnabled(sendFilesButton, paired && !uploadInFlight);
+        setViewEnabled(receiveNowButton, paired);
+        setViewEnabled(sendClipButton, paired);
+        setViewEnabled(getClipButton, paired);
+        setViewEnabled(checkConnectionRow, paired);
+        setViewEnabled(unpairRow, paired);
 
         if (paired) {
-            pairedBanner.setText("●  Paired with " + mac.macName + "\n" + mac.host + ":" + mac.port + "  ·  Auto-receiving while open");
-            pairedBanner.setTextColor(col("#6EE7B7", "#065F46"));
-            pairedBanner.setBackground(roundedRect(col("#12261E", "#ECFDF5"), col("#1F4736", "#A7F3D0"), 14));
+            pairedBanner.setText("●  " + mac.macName + "  ·  " + mac.host);
+            pairedBanner.setTextColor(col("#34D399", "#059669"));
         } else {
-            pairedBanner.setText("●  Not paired over Wi-Fi\nKeep both devices on the same Wi-Fi, click Pair with QR on your Mac, and scan here.");
-            pairedBanner.setTextColor(col("#D4D4D8", "#374151"));
-            pairedBanner.setBackground(roundedRect(col("#1C1C1E", "#FFFFFF"), col("#2C2C2E", "#E5E7EB"), 14));
+            pairedBanner.setText("●  Not paired over Wi-Fi");
+            pairedBanner.setTextColor(col("#8E8E93", "#6B7280"));
         }
     }
 
@@ -544,40 +544,63 @@ public final class MainActivity extends AppCompatActivity {
         }
     }
 
-    private LinearLayout makeCard(String titleText, int accentColor) {
+    private LinearLayout makeSurfaceCard(int padDp) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(15), dp(14), dp(15), dp(15));
-        card.setBackground(roundedRect(col("#1C1C1E", "#FFFFFF"), col("#2C2C2E", "#E5E7EB"), 16));
-
-        TextView header = text(titleText, 12.5f, accentColor);
-        header.setTypeface(Typeface.DEFAULT_BOLD);
-        header.setPadding(dp(2), 0, 0, dp(8));
-        card.addView(header);
+        if (padDp > 0) card.setPadding(dp(padDp), dp(padDp), dp(padDp), dp(padDp));
+        card.setBackground(solidRounded(col("#17171B", "#FFFFFF"), 20));
         return card;
+    }
+
+    private View settingsRow(String label, int textColor, boolean showChevron, View.OnClickListener listener) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(50));
+        row.setPadding(dp(18), dp(12), dp(18), dp(12));
+        row.setClickable(true);
+        row.setFocusable(true);
+        int ripple = isDarkMode() ? Color.parseColor("#1FFFFFFF") : Color.parseColor("#12000000");
+        row.setBackground(new RippleDrawable(ColorStateList.valueOf(ripple), null, solidRounded(Color.WHITE, 12)));
+
+        TextView title = text(label, 15, textColor);
+        row.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        if (showChevron) {
+            TextView chevron = text("›", 20, col("#52525B", "#9CA3AF"));
+            row.addView(chevron);
+        }
+        row.setOnClickListener(listener);
+        return row;
+    }
+
+    private View hairlineDivider() {
+        View line = new View(this);
+        line.setBackgroundColor(col("#26262C", "#E5E7EB"));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1) / 2));
+        lp.leftMargin = dp(18);
+        lp.rightMargin = dp(18);
+        line.setLayoutParams(lp);
+        return line;
     }
 
     private LinearLayout twoColumnRow(View left, View right) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, -2, 1f);
-        leftLp.rightMargin = dp(4);
+        leftLp.rightMargin = dp(5);
         LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, -2, 1f);
-        rightLp.leftMargin = dp(4);
+        rightLp.leftMargin = dp(5);
         row.addView(left, leftLp);
         row.addView(right, rightLp);
         return row;
     }
 
-    private Button secondaryButton(String label, View.OnClickListener listener) {
-        return styledButton(label, col("#2C2C2E", "#F3F4F6"), col("#3A3A3C", "#E5E7EB"), col("#F4F4F5", "#111827"), listener);
+    private Button tileButton(String label, View.OnClickListener listener) {
+        return pillButton(label, col("#24242A", "#F3F4F6"), col("#F4F4F5", "#111827"), 13, listener);
     }
 
-    private Button dangerButton(String label, View.OnClickListener listener) {
-        return styledButton(label, col("#2C2C2E", "#FEF2F2"), col("#4A2525", "#FECACA"), col("#FF6961", "#DC2626"), listener);
-    }
-
-    private Button styledButton(String label, int fillColor, int borderColor, int textColor, View.OnClickListener listener) {
+    private Button pillButton(String label, int fillColor, int textColor, int radiusDp, View.OnClickListener listener) {
         Button button = new Button(this);
         button.setAllCaps(false);
         button.setText(label);
@@ -586,27 +609,25 @@ public final class MainActivity extends AppCompatActivity {
         button.setMinimumHeight(dp(44));
         button.setPadding(dp(14), dp(10), dp(14), dp(10));
         button.setStateListAnimator(null);
-        // Clear AppCompat's default Material/theme backgroundTint so our exact colors render cleanly.
         button.setBackgroundTintList(null);
         ViewCompat.setBackgroundTintList(button, null);
-        GradientDrawable shape = roundedRect(fillColor, borderColor, 12);
-        int ripple = isDarkMode() ? Color.parseColor("#28FFFFFF") : Color.parseColor("#18000000");
+        GradientDrawable shape = solidRounded(fillColor, radiusDp);
+        int ripple = isDarkMode() ? Color.parseColor("#26FFFFFF") : Color.parseColor("#16000000");
         button.setBackground(new RippleDrawable(ColorStateList.valueOf(ripple), shape, null));
         button.setOnClickListener(listener);
         return button;
     }
 
-    private GradientDrawable roundedRect(int fillColor, int borderColor, int radiusDp) {
+    private GradientDrawable solidRounded(int fillColor, int radiusDp) {
         GradientDrawable d = new GradientDrawable();
         d.setColor(fillColor);
         d.setCornerRadius(dp(radiusDp));
-        d.setStroke(dp(1), borderColor);
         return d;
     }
 
-    private void setButtonEnabled(Button button, boolean enabled) {
-        button.setEnabled(enabled);
-        button.setAlpha(enabled ? 1.0f : 0.42f);
+    private void setViewEnabled(View view, boolean enabled) {
+        view.setEnabled(enabled);
+        view.setAlpha(enabled ? 1.0f : 0.38f);
     }
 
     private LinearLayout.LayoutParams fullWidthParams(int topDp) {
