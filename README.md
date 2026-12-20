@@ -16,7 +16,7 @@ No cloud accounts, no relay servers, no tracking. Everything stays on your USB c
 - **Two-Way Clipboard Sync:** Copy and paste seamlessly between Mac and Android (`Cmd + C` / `Cmd + V` during mirroring, or via the NearDoc companion app over Wi-Fi).
 - **Integrated macOS Notification Center & Call Controls:** Receive Android notifications directly in macOS Notification Center, and accept or decline incoming calls right from your Mac.
 - **Phone Camera Preview & Screen Recording:** Preview your phone's front camera (Android 12+) or record your mirrored screen to `.mp4`.
-- **Convenience:** Keep your phone awake while mirroring (`--stay-awake`) and optionally keep your phone's physical screen dark on your desk (**Keep phone screen off while mirroring**).
+- **Convenience:** Keep your phone awake while mirroring (`--stay-awake`), seamlessly switch between Wi-Fi and USB without duplicate mirror windows, and optionally keep your phone's physical screen dark on your desk (**Keep phone screen off**, or press `⌥O` inside the mirror window anytime).
 
 ## Requirements
 
