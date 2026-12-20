@@ -817,9 +817,10 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         }
     }
 
-    private func mirrorAudioFlags() -> [String] {
+    private func mirrorAudioFlags(isWifi: Bool) -> [String] {
         if audioForwardCheckbox?.state == .on {
-            return ["--audio-source=output", "--audio-codec=opus", "--audio-bit-rate=128K", "--audio-buffer=50"]
+            let bufferMs = isWifi ? "200" : "150"
+            return ["--audio-source=output", "--audio-codec=opus", "--audio-bit-rate=192K", "--audio-buffer=\(bufferMs)", "--audio-output-buffer=20"]
         }
         return ["--no-audio"]
     }
@@ -991,7 +992,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         let panel = NSSavePanel(); panel.nameFieldStringValue = "NearDoc-Recording.mp4"; panel.allowedContentTypes = [.mpeg4Movie]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         launchScrcpy(
-            ["-s", serial, "--max-size=1024", "--video-bit-rate=6M", "--max-fps=60", "--video-codec=h264", "--mouse=sdk", "--keyboard=sdk", "--record", url.path] + mirrorAudioFlags(),
+            ["-s", serial, "--max-size=1024", "--video-bit-rate=6M", "--max-fps=60", "--video-codec=h264", "--mouse=sdk", "--keyboard=sdk", "--record", url.path] + mirrorAudioFlags(isWifi: serial.contains(":")),
             statusText: "Recording your phone screen to \(url.lastPathComponent)…",
             endLabel: "Recording ended"
         )
@@ -1335,7 +1336,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                 DispatchQueue.main.async {
                     self.lastMirrorMode = "wifi"
                     self.launchScrcpy(
-                        ["-s", endpoint] + self.mirrorVideoFlags(isWifi: true) + ["--mouse=sdk", "--keyboard=sdk"] + self.mirrorAudioFlags() + self.mirrorConvenienceFlags(),
+                        ["-s", endpoint] + self.mirrorVideoFlags(isWifi: true) + ["--mouse=sdk", "--keyboard=sdk"] + self.mirrorAudioFlags(isWifi: true) + self.mirrorConvenienceFlags(),
                         statusText: "Wi-Fi mirror opened at \(endpoint). Drag Mac files onto the mirror window, or open Phone Files to drag out.",
                         endLabel: "Wi-Fi mirroring ended"
                     )
@@ -1391,7 +1392,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             }
             lastMirrorMode = "usb"
             launchScrcpy(
-                ["--select-usb"] + mirrorVideoFlags(isWifi: false) + ["--mouse=sdk", "--keyboard=sdk"] + mirrorAudioFlags() + mirrorConvenienceFlags(),
+                ["--select-usb"] + mirrorVideoFlags(isWifi: false) + ["--mouse=sdk", "--keyboard=sdk"] + mirrorAudioFlags(isWifi: false) + mirrorConvenienceFlags(),
                 statusText: "USB mirror opened. Drag Mac files onto the mirror window, or open Phone Files to drag out.",
                 endLabel: "Mirroring ended"
             )
