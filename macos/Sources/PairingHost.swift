@@ -31,6 +31,8 @@ final class PairingHost {
     private var hostAddress = ""
     private var pairSecret = ""
     private var pairingCode = ""
+    private var restartWorkItem: DispatchWorkItem?
+    private var wakeObserver: NSObjectProtocol?
 
     private var sessionToken: String = ""
     private var _pairedDeviceName: String = ""
@@ -64,6 +66,19 @@ final class PairingHost {
         }
         self.sessionToken = Self.loadKeychainToken() ?? ""
         self._pairedDeviceName = defaults.string(forKey: Self.deviceNameKey) ?? ""
+        self.wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.restartListenerAfterWake()
+        }
+    }
+
+    deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
     }
 
     func startIfPaired() {
@@ -83,6 +98,8 @@ final class PairingHost {
     func unpair() {
         ioQueue.async { [weak self] in
             guard let self else { return }
+            self.restartWorkItem?.cancel()
+            self.restartWorkItem = nil
             self.sessionToken = ""
             self._pairedDeviceName = ""
             self.pairSecret = ""
@@ -129,6 +146,8 @@ final class PairingHost {
     func stop() {
         ioQueue.async { [weak self] in
             guard let self else { return }
+            self.restartWorkItem?.cancel()
+            self.restartWorkItem = nil
             if let transfer = self.activeTransfer {
                 self._isTransferPaused = false
                 self.activeTransfer = nil
@@ -211,6 +230,8 @@ final class PairingHost {
             guard let self else { return }
             switch state {
             case .ready:
+                self.restartWorkItem?.cancel()
+                self.restartWorkItem = nil
                 guard let port = newListener.port else {
                     self.notifyStatus("Local listener did not provide a port.")
                     return
@@ -226,7 +247,10 @@ final class PairingHost {
                 self.listener?.cancel()
                 self.listener = nil
                 self.activePort = 0
-                self.notifyStatus("Local listener failed: \(error.localizedDescription)")
+                self.notifyStatus("Local listener interrupted (\(error.localizedDescription)). Auto-restarting…")
+                if !self.sessionToken.isEmpty {
+                    self.scheduleListenerRestartLocked(delay: 2.0)
+                }
             default:
                 break
             }
@@ -235,6 +259,31 @@ final class PairingHost {
         if showQR {
             notifyStatus("Starting encrypted local pairing listener on \(hostAddress)…")
         }
+    }
+
+    private func restartListenerAfterWake() {
+        ioQueue.async { [weak self] in
+            guard let self, !self.sessionToken.isEmpty else { return }
+            self.listener?.cancel()
+            self.listener = nil
+            self.activePort = 0
+            self.scheduleListenerRestartLocked(delay: 1.5)
+        }
+    }
+
+    private func scheduleListenerRestartLocked(delay: TimeInterval) {
+        restartWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.sessionToken.isEmpty else { return }
+            do {
+                try self.ensureListeningLocked(showQR: false)
+            } catch {
+                self.notifyStatus("Waiting for local Wi-Fi to restore listener…")
+                self.scheduleListenerRestartLocked(delay: min(delay * 2.0, 15.0))
+            }
+        }
+        restartWorkItem = work
+        ioQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func emitQRCodeLocked() {
@@ -253,8 +302,13 @@ final class PairingHost {
 
     private func handle(_ connection: NWConnection) {
         let reader = BufferedConnection(connection: connection)
+        let headerTimeout = DispatchWorkItem {
+            connection.cancel()
+        }
+        ioQueue.asyncAfter(deadline: .now() + 15.0, execute: headerTimeout)
         connection.start(queue: ioQueue)
         reader.readLine { [weak self] line, leftover in
+            headerTimeout.cancel()
             guard let self, let line else {
                 connection.cancel()
                 return
@@ -291,19 +345,24 @@ final class PairingHost {
                 reader.sendAndClose("DENIED\n")
                 return
             }
-            var text = ""
-            DispatchQueue.main.sync {
-                text = NSPasteboard.general.string(forType: .string) ?? ""
+            DispatchQueue.main.async { [weak self] in
+                let text = NSPasteboard.general.string(forType: .string) ?? ""
+                self?.ioQueue.async { [weak self] in
+                    guard let self else {
+                        reader.sendAndClose("ERR closed\n")
+                        return
+                    }
+                    let plain = Data(text.utf8.prefix(1_048_576))
+                    guard let encrypted = self.encryptSessionData(plain) else {
+                        reader.sendAndClose("ERR crypto\n")
+                        return
+                    }
+                    var response = Data("OK \(encrypted.count)\n".utf8)
+                    response.append(encrypted)
+                    reader.sendAndClose(response)
+                    self.notifyStatus("Sent encrypted Mac clipboard (\(plain.count) bytes) to \(self.displayPhoneName()).")
+                }
             }
-            let plain = Data(text.utf8.prefix(1_048_576))
-            guard let encrypted = encryptSessionData(plain) else {
-                reader.sendAndClose("ERR crypto\n")
-                return
-            }
-            var response = Data("OK \(encrypted.count)\n".utf8)
-            response.append(encrypted)
-            reader.sendAndClose(response)
-            notifyStatus("Sent encrypted Mac clipboard (\(plain.count) bytes) to \(displayPhoneName()).")
         case "FILE_PUSH":
             handleFilePush(fields: fields, leftover: leftover, reader: reader)
         case "PENDING":

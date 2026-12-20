@@ -20,6 +20,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     private var unpairButton: NSButton!
     private var screenOffCheckbox: NSButton!
     private var lastMirrorMode: String?
+    private var lastMirrorSerial: String?
     private var navPanel: NSPanel?
     private var navActionButtons: [NSButton] = []
     private var navToggleButton: NSButton?
@@ -742,6 +743,14 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         )
     }
 
+    private func wakePhoneScreenIfNeeded(serial: String?) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            guard let target = serial ?? self.activeAdbSerial() else { return }
+            _ = try? self.run(ToolLocator.adbPath(), ["-s", target, "shell", "input", "keyevent", "224"])
+        }
+    }
+
     private func launchScrcpy(_ arguments: [String], statusText: String, endLabel: String) {
         let scrcpyPath = ToolLocator.scrcpyPath()
         guard FileManager.default.isExecutableFile(atPath: scrcpyPath) else {
@@ -754,15 +763,58 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         mirror.arguments = arguments
         mirror.environment = toolEnvironment()
 
+        let usedScreenOff = arguments.contains("--turn-screen-off")
+        var sessionSerial: String?
+        if let idx = arguments.firstIndex(of: "-s"), idx + 1 < arguments.count {
+            sessionSerial = arguments[idx + 1]
+        }
+        lastMirrorSerial = sessionSerial
+
         let outputPipe = Pipe()
         mirror.standardOutput = outputPipe
         mirror.standardError = outputPipe
 
+        // Continuously drain stdout/stderr so scrcpy never blocks on the 64 KB OS pipe buffer.
+        let outputLock = NSLock()
+        var recentLines: [String] = []
+        var partialLine = ""
+        let appendChunk: (Data) -> Void = { chunk in
+            guard !chunk.isEmpty, let str = String(data: chunk, encoding: .utf8) else { return }
+            outputLock.lock()
+            let combined = partialLine + str
+            var parts = combined.components(separatedBy: .newlines)
+            partialLine = parts.popLast() ?? ""
+            for raw in parts {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    recentLines.append(trimmed)
+                    if recentLines.count > 40 { recentLines.removeFirst() }
+                }
+            }
+            outputLock.unlock()
+        }
+        outputPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            appendChunk(chunk)
+        }
+
         mirror.terminationHandler = { [weak self] p in
-            let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
-            let text = String(data: data, encoding: .utf8) ?? ""
-            let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            outputPipe.fileHandleForReading.readabilityHandler = nil
+            let trailing = outputPipe.fileHandleForReading.availableData
+            appendChunk(trailing)
+            outputLock.lock()
+            let leftover = partialLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !leftover.isEmpty { recentLines.append(leftover) }
+            let lines = recentLines
+            outputLock.unlock()
             let errorLine = lines.last(where: { $0.hasPrefix("ERROR:") }) ?? lines.last
+            if usedScreenOff {
+                self?.wakePhoneScreenIfNeeded(serial: sessionSerial)
+            }
             DispatchQueue.main.async {
                 self?.process = nil
                 self?.mirrorApplication = nil
@@ -786,6 +838,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             status.stringValue = statusText
             record("scrcpy started: \(arguments.joined(separator: " "))")
         } catch {
+            outputPipe.fileHandleForReading.readabilityHandler = nil
             status.stringValue = "Could not start scrcpy: \(error.localizedDescription)"
             record("scrcpy launch error: \(error.localizedDescription)")
         }
@@ -1003,6 +1056,8 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
 
                 guard let endpoint = resolvedEndpoint else { return }
                 UserDefaults.standard.set(endpoint, forKey: savedKey)
+                // Wake phone display cleanly before starting Wi-Fi mirroring if it was asleep.
+                _ = try? self.run(ToolLocator.adbPath(), ["-s", endpoint, "shell", "input", "keyevent", "224"])
 
                 DispatchQueue.main.async {
                     self.lastMirrorMode = "wifi"
@@ -1141,7 +1196,20 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         navPanel?.orderOut(nil)
     }
 
-    @objc private func stopMirror() { process?.terminate(); process = nil; hideFloatingNav(); status.stringValue = "Mirroring stopped."; record("Mirror stopped by user") }
+    @objc private func stopMirror() {
+        let serialToWake = lastMirrorSerial
+        let shouldWake = (screenOffCheckbox?.state == .on)
+        process?.terminationHandler = nil
+        process?.terminate()
+        process = nil
+        mirrorApplication = nil
+        hideFloatingNav()
+        if shouldWake {
+            wakePhoneScreenIfNeeded(serial: serialToWake)
+        }
+        status.stringValue = "Mirroring stopped."
+        record("Mirror stopped by user")
+    }
     @objc private func showLog() {
         if logPanel == nil {
             let panel = NSPanel(
