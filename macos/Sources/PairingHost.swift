@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import Network
 import CryptoKit
+import Security
 
 struct QueuedMacFile {
     let id: String
@@ -11,11 +12,18 @@ struct QueuedMacFile {
 }
 
 /// Persistent local-network server for NearDoc.
-/// Handles one-time QR pairing (HMAC-SHA256), high-speed streaming file transfer, and clipboard sync.
+/// Uses CSPRNG secrets, Keychain token storage, HMAC-SHA256 + timestamp/nonce replay protection,
+/// and AES-256-GCM authenticated encryption for pairing, clipboard, notifications, and multi-GB file streaming.
 final class PairingHost {
-    private static let tokenKey = "neardoc.paired.token"
+    private static let keychainService = "com.shahnawaz.neardoc.mac"
+    private static let keychainAccount = "sessionToken"
+    private static let legacyTokenKeys = ["neardoc.paired.token", "linkbridge.paired.token"]
     private static let deviceNameKey = "neardoc.paired.deviceName"
     private static let maxFileBytes: Int64 = 20 * 1024 * 1024 * 1024 // 20 GB
+    private static let maxClipCipherBytes = 1_048_576 + 64
+    private static let maxChunkPlainBytes = 262_144 // 256 KB per encrypted chunk
+    private static let maxTimestampSkewSec: Int64 = 120
+    private static let nonceTtlSec: TimeInterval = 300
 
     private let ioQueue = DispatchQueue(label: "com.neardoc.net", qos: .userInitiated)
     private var listener: NWListener?
@@ -24,13 +32,14 @@ final class PairingHost {
     private var pairSecret = ""
     private var pairingCode = ""
 
-    private var sessionToken: String
-    private(set) var pairedDeviceName: String
+    private var sessionToken: String = ""
+    private var _pairedDeviceName: String = ""
+    private var seenNonces: [String: Date] = [:]
 
     private var queuedFiles: [QueuedMacFile] = []
     private var queuedClipboard: (id: String, text: String)?
     private var activeTransfer: BufferedConnection?
-    private(set) var isTransferPaused = false
+    private var _isTransferPaused = false
 
     var onStatus: ((String) -> Void)?
     var onPairingCode: ((String?) -> Void)?
@@ -39,95 +48,132 @@ final class PairingHost {
     var onNotificationReceived: ((String, String, String, String, Bool) -> Void)?
     var onTransferStateChanged: ((Bool, Bool) -> Void)?
 
-    var isPaired: Bool { !sessionToken.isEmpty }
+    var isPaired: Bool {
+        ioQueue.sync { !sessionToken.isEmpty }
+    }
+
+    var pairedDeviceName: String {
+        ioQueue.sync { _pairedDeviceName }
+    }
 
     init() {
         let defaults = UserDefaults.standard
-        self.sessionToken = defaults.string(forKey: Self.tokenKey) ?? ""
-        self.pairedDeviceName = defaults.string(forKey: Self.deviceNameKey) ?? ""
+        // Clean up any legacy plaintext token keys from UserDefaults.
+        for key in Self.legacyTokenKeys {
+            defaults.removeObject(forKey: key)
+        }
+        self.sessionToken = Self.loadKeychainToken() ?? ""
+        self._pairedDeviceName = defaults.string(forKey: Self.deviceNameKey) ?? ""
     }
 
     func startIfPaired() {
-        guard isPaired else { return }
-        try? ensureListening(showQR: false)
+        ioQueue.async { [weak self] in
+            guard let self, !self.sessionToken.isEmpty else { return }
+            try? self.ensureListeningLocked(showQR: false)
+        }
     }
 
     func beginPairing() throws {
-        pairSecret = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        try ensureListening(showQR: true)
+        try ioQueue.sync {
+            pairSecret = Self.randomHex(byteCount: 32)
+            try ensureListeningLocked(showQR: true)
+        }
     }
 
     func unpair() {
-        sessionToken = ""
-        pairedDeviceName = ""
-        pairSecret = ""
-        pairingCode = ""
-        queuedFiles.removeAll()
-        queuedClipboard = nil
-        UserDefaults.standard.removeObject(forKey: Self.tokenKey)
-        UserDefaults.standard.removeObject(forKey: Self.deviceNameKey)
-        listener?.cancel()
-        listener = nil
-        activePort = 0
-        onPairingCode?(nil)
-        onPairedStateChanged?(false, "")
-        onStatus?("Unpaired from phone. Click Pair phone with QR to link again.")
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            self.sessionToken = ""
+            self._pairedDeviceName = ""
+            self.pairSecret = ""
+            self.pairingCode = ""
+            self.seenNonces.removeAll()
+            self.queuedFiles.removeAll()
+            self.queuedClipboard = nil
+            Self.deleteKeychainToken()
+            UserDefaults.standard.removeObject(forKey: Self.deviceNameKey)
+            self.listener?.cancel()
+            self.listener = nil
+            self.activePort = 0
+            DispatchQueue.main.async { [weak self] in
+                self?.onPairingCode?(nil)
+                self?.onPairedStateChanged?(false, "")
+                self?.onStatus?("Unpaired from phone. Click Pair phone with QR to link again.")
+            }
+        }
     }
 
     func togglePauseTransfer() -> Bool {
-        guard let transfer = activeTransfer else { return false }
-        isTransferPaused.toggle()
-        let paused = isTransferPaused
-        ioQueue.async { transfer.setPaused(paused) }
-        DispatchQueue.main.async { [weak self] in self?.onTransferStateChanged?(true, paused) }
-        notifyStatus(paused ? "Wi-Fi file transfer paused." : "Resuming Wi-Fi file transfer…")
-        return paused
+        ioQueue.sync {
+            guard let transfer = activeTransfer else { return false }
+            _isTransferPaused.toggle()
+            let paused = _isTransferPaused
+            transfer.setPaused(paused)
+            DispatchQueue.main.async { [weak self] in self?.onTransferStateChanged?(true, paused) }
+            notifyStatus(paused ? "Wi-Fi file transfer paused." : "Resuming Wi-Fi file transfer…")
+            return paused
+        }
     }
 
     func stopActiveTransfer() {
-        guard let transfer = activeTransfer else { return }
-        isTransferPaused = false
-        activeTransfer = nil
-        ioQueue.async { transfer.cancelTransfer() }
-        DispatchQueue.main.async { [weak self] in self?.onTransferStateChanged?(false, false) }
-        notifyStatus("Wi-Fi file transfer stopped.")
+        ioQueue.async { [weak self] in
+            guard let self, let transfer = self.activeTransfer else { return }
+            self._isTransferPaused = false
+            self.activeTransfer = nil
+            transfer.cancelTransfer()
+            DispatchQueue.main.async { [weak self] in self?.onTransferStateChanged?(false, false) }
+            self.notifyStatus("Wi-Fi file transfer stopped.")
+        }
     }
 
     func stop() {
-        stopActiveTransfer()
-        listener?.cancel()
-        listener = nil
-        activePort = 0
-        pairSecret = ""
-        pairingCode = ""
-        onPairingCode?(nil)
-        onStatus?("Local bridge listener stopped.")
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            if let transfer = self.activeTransfer {
+                self._isTransferPaused = false
+                self.activeTransfer = nil
+                transfer.cancelTransfer()
+            }
+            self.listener?.cancel()
+            self.listener = nil
+            self.activePort = 0
+            self.pairSecret = ""
+            self.pairingCode = ""
+            DispatchQueue.main.async { [weak self] in
+                self?.onPairingCode?(nil)
+                self?.onStatus?("Local listener stopped.")
+            }
+        }
     }
 
     func queueFilesForPhone(_ urls: [URL]) -> Int {
-        guard isPaired else { return 0 }
-        try? ensureListening(showQR: false)
-        var added = 0
-        for url in urls {
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let sizeNum = attrs[.size] as? NSNumber else { continue }
-            let item = QueuedMacFile(
-                id: UUID().uuidString.replacingOccurrences(of: "-", with: ""),
-                url: url,
-                name: url.lastPathComponent,
-                size: sizeNum.int64Value
-            )
-            queuedFiles.append(item)
-            added += 1
+        ioQueue.sync {
+            guard !sessionToken.isEmpty else { return 0 }
+            try? ensureListeningLocked(showQR: false)
+            var added = 0
+            for url in urls {
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                      let sizeNum = attrs[.size] as? NSNumber else { continue }
+                let item = QueuedMacFile(
+                    id: Self.randomHex(byteCount: 16),
+                    url: url,
+                    name: url.lastPathComponent,
+                    size: sizeNum.int64Value
+                )
+                queuedFiles.append(item)
+                added += 1
+            }
+            return added
         }
-        return added
     }
 
     func queueClipboardForPhone(_ text: String) -> Bool {
-        guard isPaired, !text.isEmpty else { return false }
-        try? ensureListening(showQR: false)
-        queuedClipboard = (id: UUID().uuidString.replacingOccurrences(of: "-", with: ""), text: text)
-        return true
+        ioQueue.sync {
+            guard !sessionToken.isEmpty, !text.isEmpty else { return false }
+            try? ensureListeningLocked(showQR: false)
+            queuedClipboard = (id: Self.randomHex(byteCount: 16), text: text)
+            return true
+        }
     }
 
     func receivedFilesDirectory() -> URL {
@@ -138,12 +184,14 @@ final class PairingHost {
         return folder
     }
 
-    private func ensureListening(showQR: Bool) throws {
+    // MARK: - Listener (called strictly on ioQueue)
+
+    private func ensureListeningLocked(showQR: Bool) throws {
         guard let address = localIPv4() else { throw PairingError.noLocalAddress }
         hostAddress = address
 
         if listener != nil, activePort > 0 {
-            if showQR { emitQRCode() }
+            if showQR { emitQRCodeLocked() }
             return
         }
 
@@ -164,34 +212,34 @@ final class PairingHost {
             switch state {
             case .ready:
                 guard let port = newListener.port else {
-                    self.notifyStatus("Local bridge listener did not provide a port.")
+                    self.notifyStatus("Local listener did not provide a port.")
                     return
                 }
                 self.activePort = port.rawValue
                 if showQR && !self.pairSecret.isEmpty {
-                    self.emitQRCode()
-                } else if self.isPaired {
-                    let name = self.pairedDeviceName.isEmpty ? "your phone" : self.pairedDeviceName
-                    self.notifyStatus("Ready for \(name) on \(self.hostAddress):\(self.activePort).")
+                    self.emitQRCodeLocked()
+                } else if !self.sessionToken.isEmpty {
+                    let name = self._pairedDeviceName.isEmpty ? "your phone" : self._pairedDeviceName
+                    self.notifyStatus("Ready for \(name) on \(self.hostAddress):\(self.activePort) (encrypted).")
                 }
             case .failed(let error):
                 self.listener?.cancel()
                 self.listener = nil
                 self.activePort = 0
-                self.notifyStatus("Local bridge listener failed: \(error.localizedDescription)")
+                self.notifyStatus("Local listener failed: \(error.localizedDescription)")
             default:
                 break
             }
         }
         newListener.start(queue: ioQueue)
         if showQR {
-            notifyStatus("Starting local pairing listener on \(hostAddress)…")
+            notifyStatus("Starting encrypted local pairing listener on \(hostAddress)…")
         }
     }
 
-    private func emitQRCode() {
+    private func emitQRCodeLocked() {
         guard activePort > 0, !pairSecret.isEmpty else { return }
-        pairingCode = "LB1|\(hostAddress)|\(activePort)|\(pairSecret)"
+        pairingCode = "ND2|\(hostAddress)|\(activePort)|\(pairSecret)"
         notifyStatus("Scan this QR code with NearDoc on your phone (\(hostAddress):\(activePort)).")
         let codeCopy = pairingCode
         DispatchQueue.main.async { [weak self] in self?.onPairingCode?(codeCopy) }
@@ -201,7 +249,7 @@ final class PairingHost {
         DispatchQueue.main.async { [weak self] in self?.onStatus?(text) }
     }
 
-    // MARK: - Connection Handling (runs on background ioQueue so large transfers never block UI)
+    // MARK: - Connection Handling (runs strictly on ioQueue)
 
     private func handle(_ connection: NWConnection) {
         let reader = BufferedConnection(connection: connection)
@@ -223,10 +271,12 @@ final class PairingHost {
         }
 
         switch command {
-        case "LB1":
+        case "ND2":
             handlePairHandshake(fields: fields, reader: reader)
         case "PING":
-            guard fields.count == 3, verifySession(fields[2], message: "PING:\(fields[1])") else {
+            // PING <ts> <nonce> <proof>
+            guard fields.count == 4,
+                  verifySession(tsStr: fields[1], nonce: fields[2], proof: fields[3], message: "PING:\(fields[1]):\(fields[2])") else {
                 reader.sendAndClose("DENIED\n")
                 return
             }
@@ -235,7 +285,9 @@ final class PairingHost {
         case "CLIP_PUSH":
             handleClipPush(fields: fields, leftover: leftover, reader: reader)
         case "CLIP_PULL":
-            guard fields.count == 3, verifySession(fields[2], message: "CLIP_PULL:\(fields[1])") else {
+            // CLIP_PULL <ts> <nonce> <proof>
+            guard fields.count == 4,
+                  verifySession(tsStr: fields[1], nonce: fields[2], proof: fields[3], message: "CLIP_PULL:\(fields[1]):\(fields[2])") else {
                 reader.sendAndClose("DENIED\n")
                 return
             }
@@ -243,27 +295,41 @@ final class PairingHost {
             DispatchQueue.main.sync {
                 text = NSPasteboard.general.string(forType: .string) ?? ""
             }
-            let payload = Data(text.utf8)
-            var response = Data("OK \(payload.count)\n".utf8)
-            response.append(payload)
+            let plain = Data(text.utf8.prefix(1_048_576))
+            guard let encrypted = encryptSessionData(plain) else {
+                reader.sendAndClose("ERR crypto\n")
+                return
+            }
+            var response = Data("OK \(encrypted.count)\n".utf8)
+            response.append(encrypted)
             reader.sendAndClose(response)
-            notifyStatus("Sent Mac clipboard (\(payload.count) bytes) to \(displayPhoneName()).")
+            notifyStatus("Sent encrypted Mac clipboard (\(plain.count) bytes) to \(displayPhoneName()).")
         case "FILE_PUSH":
             handleFilePush(fields: fields, leftover: leftover, reader: reader)
         case "PENDING":
-            guard fields.count == 3, verifySession(fields[2], message: "PENDING:\(fields[1])") else {
+            // PENDING <ts> <nonce> <proof>
+            guard fields.count == 4,
+                  verifySession(tsStr: fields[1], nonce: fields[2], proof: fields[3], message: "PENDING:\(fields[1]):\(fields[2])") else {
                 reader.sendAndClose("DENIED\n")
                 return
             }
             if let clip = queuedClipboard {
                 queuedClipboard = nil
-                let payload = Data(clip.text.utf8)
-                var response = Data("CLIP \(clip.id) \(payload.count)\n".utf8)
-                response.append(payload)
+                let plain = Data(clip.text.utf8.prefix(1_048_576))
+                guard let encrypted = encryptSessionData(plain) else {
+                    reader.sendAndClose("ERR crypto\n")
+                    return
+                }
+                var response = Data("CLIP \(clip.id) \(encrypted.count)\n".utf8)
+                response.append(encrypted)
                 reader.sendAndClose(response)
-                notifyStatus("Synced Mac clipboard to \(displayPhoneName()).")
+                notifyStatus("Synced encrypted Mac clipboard to \(displayPhoneName()).")
             } else if let file = queuedFiles.first {
-                reader.sendAndClose("FILE \(file.id) \(b64Encode(file.name)) \(file.size)\n")
+                guard let encName = encryptSessionData(Data(file.name.utf8)) else {
+                    reader.sendAndClose("ERR crypto\n")
+                    return
+                }
+                reader.sendAndClose("FILE \(file.id) \(b64EncodeData(encName)) \(file.size)\n")
             } else {
                 reader.sendAndClose("NONE\n")
             }
@@ -277,16 +343,25 @@ final class PairingHost {
     }
 
     private func handleNotifPush(fields: [String], reader: BufferedConnection) {
-        guard fields.count >= 6,
-              verifySession(fields[2], message: "NOTIF_PUSH:\(fields[1]):\(fields[3]):\(fields[4]):\(fields[5])"),
-              let appName = b64Decode(fields[3]),
-              let title = b64Decode(fields[4]),
-              let body = b64Decode(fields[5]) else {
+        // NOTIF_PUSH <ts> <nonce> <proof> <encPayloadB64>
+        guard fields.count == 5,
+              verifySession(tsStr: fields[1], nonce: fields[2], proof: fields[3], message: "NOTIF_PUSH:\(fields[1]):\(fields[2]):\(fields[4])"),
+              let cipherData = b64DecodeData(fields[4]),
+              let plainData = decryptSessionData(cipherData),
+              let decoded = String(data: plainData, encoding: .utf8) else {
             reader.sendAndClose("DENIED\n")
             return
         }
-        let key = fields.count >= 7 ? (b64Decode(fields[6]) ?? "") : ""
-        let isCall = fields.count >= 8 && fields[7] == "CALL"
+        let parts = decoded.split(separator: "\n", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 5,
+              let appName = b64Decode(parts[0]),
+              let title = b64Decode(parts[1]),
+              let body = b64Decode(parts[2]),
+              let key = b64Decode(parts[3]) else {
+            reader.sendAndClose("ERR format\n")
+            return
+        }
+        let isCall = (parts[4] == "CALL")
         reader.sendAndClose("OK\n")
         DispatchQueue.main.async { [weak self] in
             self?.onNotificationReceived?(appName, title, body, key, isCall)
@@ -294,46 +369,58 @@ final class PairingHost {
     }
 
     private func handlePairHandshake(fields: [String], reader: BufferedConnection) {
+        // ND2 <clientNonce> <clientProof> <b64DeviceName>
         guard !pairSecret.isEmpty,
               fields.count >= 3,
-              hmac(secret: pairSecret, value: "client:\(fields[1])") == fields[2] else {
+              constantTimeEqual(hmac(secret: pairSecret, value: "client:\(fields[1])"), fields[2]) else {
             reader.sendAndClose("DENIED\n")
             return
         }
 
         let phoneName = fields.count >= 4 ? (b64Decode(fields[3]) ?? "Android Phone") : "Android Phone"
-        let serverNonce = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let serverNonce = Self.randomHex(byteCount: 16)
         let serverProof = hmac(secret: pairSecret, value: "server:\(fields[1]):\(serverNonce)")
-        let newToken = UUID().uuidString.replacingOccurrences(of: "-", with: "") +
-                       UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let newToken = Self.randomHex(byteCount: 32)
         let macName = Host.current().localizedName ?? "Mac"
 
+        // Encrypt newToken under a one-time pairing key derived from pairSecret + both nonces.
+        let pairKey = deriveKey(material: "\(pairSecret):pair:\(fields[1]):\(serverNonce)")
+        guard let encTokenData = aesGcmSeal(Data(newToken.utf8), key: pairKey) else {
+            reader.sendAndClose("ERR crypto\n")
+            return
+        }
+
         sessionToken = newToken
-        pairedDeviceName = phoneName
+        _pairedDeviceName = phoneName
         pairSecret = ""
         pairingCode = ""
+        seenNonces.removeAll()
 
-        UserDefaults.standard.set(newToken, forKey: Self.tokenKey)
+        Self.saveKeychainToken(newToken)
         UserDefaults.standard.set(phoneName, forKey: Self.deviceNameKey)
 
-        let reply = "OK \(serverNonce) \(serverProof) \(newToken) \(b64Encode(macName))\n"
+        let reply = "OK \(serverNonce) \(serverProof) \(b64EncodeData(encTokenData)) \(b64Encode(macName))\n"
         reader.sendAndClose(reply)
         DispatchQueue.main.async { [weak self] in
             self?.onPairingCode?(nil)
             self?.onPairedStateChanged?(true, phoneName)
         }
-        notifyStatus("Paired with \(phoneName) on \(hostAddress):\(activePort). Ready for files and clipboard.")
+        notifyStatus("Paired with \(phoneName) on \(hostAddress):\(activePort) (AES-256-GCM encrypted).")
     }
 
     private func handleClipPush(fields: [String], leftover: Data, reader: BufferedConnection) {
-        guard fields.count == 4,
-              let byteLen = Int(fields[3]), byteLen >= 0, byteLen <= 1_048_576,
-              verifySession(fields[2], message: "CLIP_PUSH:\(fields[1]):\(byteLen)") else {
+        // CLIP_PUSH <ts> <nonce> <proof> <cipherByteLen>
+        guard fields.count == 5,
+              let byteLen = Int(fields[4]), byteLen >= 28, byteLen <= Self.maxClipCipherBytes,
+              verifySession(tsStr: fields[1], nonce: fields[2], proof: fields[3], message: "CLIP_PUSH:\(fields[1]):\(fields[2]):\(byteLen)") else {
             reader.sendAndClose("DENIED\n")
             return
         }
         reader.readExact(byteLen, initial: leftover) { [weak self] data in
-            guard let self, let data, let text = String(data: data, encoding: .utf8) else {
+            guard let self,
+                  let data,
+                  let plain = self.decryptSessionData(data),
+                  let text = String(data: plain, encoding: .utf8) else {
                 reader.sendAndClose("ERR read\n")
                 return
             }
@@ -343,15 +430,18 @@ final class PairingHost {
             }
             reader.sendAndClose("OK\n")
             let preview = text.count > 48 ? String(text.prefix(48)) + "…" : text
-            self.notifyStatus("Received clipboard from \(self.displayPhoneName()): \"\(preview)\"")
+            self.notifyStatus("Received encrypted clipboard from \(self.displayPhoneName()): \"\(preview)\"")
         }
     }
 
     private func handleFilePush(fields: [String], leftover: Data, reader: BufferedConnection) {
-        guard fields.count == 5,
-              let rawName = b64Decode(fields[3]),
-              let byteLen = Int64(fields[4]), byteLen >= 0, byteLen <= Self.maxFileBytes,
-              verifySession(fields[2], message: "FILE_PUSH:\(fields[1]):\(fields[3]):\(byteLen)") else {
+        // FILE_PUSH <ts> <nonce> <proof> <encNameB64> <plainByteLen>
+        guard fields.count == 6,
+              verifySession(tsStr: fields[1], nonce: fields[2], proof: fields[3], message: "FILE_PUSH:\(fields[1]):\(fields[2]):\(fields[4]):\(fields[5])"),
+              let encName = b64DecodeData(fields[4]),
+              let rawNameData = decryptSessionData(encName),
+              let rawName = String(data: rawNameData, encoding: .utf8),
+              let plainLen = Int64(fields[5]), plainLen >= 0, plainLen <= Self.maxFileBytes else {
             reader.sendAndClose("DENIED\n")
             return
         }
@@ -363,16 +453,18 @@ final class PairingHost {
             return
         }
 
-        let totalMB = String(format: "%.1f", Double(byteLen) / (1024.0 * 1024.0))
+        let key = sessionAesKey()
+        let totalMB = String(format: "%.1f", Double(plainLen) / (1024.0 * 1024.0))
         activeTransfer = reader
-        isTransferPaused = false
+        _isTransferPaused = false
         DispatchQueue.main.async { [weak self] in self?.onTransferStateChanged?(true, false) }
-        notifyStatus("Receiving \(destURL.lastPathComponent) (\(totalMB) MB) from \(displayPhoneName())…")
+        notifyStatus("Receiving \(destURL.lastPathComponent) (\(totalMB) MB, encrypted) from \(displayPhoneName())…")
         var lastReportTime = Date.distantPast
 
-        reader.streamExact(
-            byteLen,
+        reader.streamEncryptedChunks(
+            expectedPlainBytes: plainLen,
             initial: leftover,
+            key: key,
             to: handle,
             onProgress: { [weak self] received in
                 guard let self else { return }
@@ -380,7 +472,7 @@ final class PairingHost {
                 if now.timeIntervalSince(lastReportTime) >= 0.5 {
                     lastReportTime = now
                     let recMB = String(format: "%.1f", Double(received) / (1024.0 * 1024.0))
-                    let pct = byteLen > 0 ? Int((Double(received) / Double(byteLen)) * 100.0) : 100
+                    let pct = plainLen > 0 ? Int((Double(received) / Double(plainLen)) * 100.0) : 100
                     self.notifyStatus("Receiving \(destURL.lastPathComponent): \(recMB) / \(totalMB) MB (\(pct)%)…")
                 }
             },
@@ -389,7 +481,7 @@ final class PairingHost {
                 try? handle.close()
                 guard let self else { reader.close(); return }
                 self.activeTransfer = nil
-                self.isTransferPaused = false
+                self._isTransferPaused = false
                 DispatchQueue.main.async { self.onTransferStateChanged?(false, false) }
                 if success {
                     reader.sendAndClose("OK\n")
@@ -398,16 +490,17 @@ final class PairingHost {
                 } else {
                     try? FileManager.default.removeItem(at: destURL)
                     reader.sendAndClose("ERR transfer\n")
-                    self.notifyStatus("File transfer stopped or failed for \(destURL.lastPathComponent).")
+                    self.notifyStatus("File transfer stopped or failed integrity check for \(destURL.lastPathComponent).")
                 }
             }
         )
     }
 
     private func handleFilePull(fields: [String], reader: BufferedConnection) {
-        guard fields.count == 4,
-              verifySession(fields[2], message: "FILE_PULL:\(fields[1]):\(fields[3])"),
-              let index = queuedFiles.firstIndex(where: { $0.id == fields[3] }) else {
+        // FILE_PULL <ts> <nonce> <proof> <fileId>
+        guard fields.count == 5,
+              verifySession(tsStr: fields[1], nonce: fields[2], proof: fields[3], message: "FILE_PULL:\(fields[1]):\(fields[2]):\(fields[4])"),
+              let index = queuedFiles.firstIndex(where: { $0.id == fields[4] }) else {
             reader.sendAndClose("DENIED\n")
             return
         }
@@ -417,8 +510,14 @@ final class PairingHost {
             notifyStatus("Could not read \(item.name) to send to phone.")
             return
         }
-        notifyStatus("Sending \(item.name) to \(displayPhoneName())…")
-        reader.sendHeaderAndStreamFile(header: Data("OK \(item.size)\n".utf8), fileHandle: handle) { [weak self] ok in
+        let key = sessionAesKey()
+        notifyStatus("Sending \(item.name) (encrypted) to \(displayPhoneName())…")
+        reader.sendHeaderAndStreamEncryptedFile(
+            header: Data("OK \(item.size)\n".utf8),
+            fileHandle: handle,
+            key: key,
+            chunkSize: Self.maxChunkPlainBytes
+        ) { [weak self] ok in
             try? handle.close()
             guard let self else { return }
             if ok {
@@ -429,15 +528,77 @@ final class PairingHost {
         }
     }
 
-    // MARK: - Helpers
+    // MARK: - Auth, Replay Protection & Crypto Helpers (called on ioQueue)
 
     private func displayPhoneName() -> String {
-        pairedDeviceName.isEmpty ? "your phone" : pairedDeviceName
+        _pairedDeviceName.isEmpty ? "your phone" : _pairedDeviceName
     }
 
-    private func verifySession(_ proof: String, message: String) -> Bool {
-        guard !sessionToken.isEmpty else { return false }
-        return hmac(secret: sessionToken, value: message) == proof
+    private func verifySession(tsStr: String, nonce: String, proof: String, message: String) -> Bool {
+        guard !sessionToken.isEmpty,
+              nonce.count >= 16,
+              let ts = Int64(tsStr) else { return false }
+
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        guard abs(nowSec - ts) <= Self.maxTimestampSkewSec else { return false }
+
+        let now = Date()
+        if seenNonces.count > 256 {
+            let cutoff = now.addingTimeInterval(-Self.nonceTtlSec)
+            seenNonces = seenNonces.filter { $0.value > cutoff }
+        }
+        if let prev = seenNonces[nonce], now.timeIntervalSince(prev) < Self.nonceTtlSec {
+            return false
+        }
+
+        let expected = hmac(secret: sessionToken, value: message)
+        guard constantTimeEqual(expected, proof) else { return false }
+        seenNonces[nonce] = now
+        return true
+    }
+
+    private func sessionAesKey() -> SymmetricKey {
+        deriveKey(material: "\(sessionToken):aes-gcm-v2")
+    }
+
+    private func deriveKey(material: String) -> SymmetricKey {
+        let digest = SHA256.hash(data: Data(material.utf8))
+        return SymmetricKey(data: digest)
+    }
+
+    private func encryptSessionData(_ plain: Data) -> Data? {
+        aesGcmSeal(plain, key: sessionAesKey())
+    }
+
+    private func decryptSessionData(_ combined: Data) -> Data? {
+        aesGcmOpen(combined, key: sessionAesKey())
+    }
+
+    private func aesGcmSeal(_ plain: Data, key: SymmetricKey, aad: Data? = nil) -> Data? {
+        do {
+            let sealed: AES.GCM.SealedBox
+            if let aad {
+                sealed = try AES.GCM.seal(plain, using: key, authenticating: aad)
+            } else {
+                sealed = try AES.GCM.seal(plain, using: key)
+            }
+            return sealed.combined
+        } catch {
+            return nil
+        }
+    }
+
+    private func aesGcmOpen(_ combined: Data, key: SymmetricKey, aad: Data? = nil) -> Data? {
+        do {
+            let box = try AES.GCM.SealedBox(combined: combined)
+            if let aad {
+                return try AES.GCM.open(box, using: key, authenticating: aad)
+            } else {
+                return try AES.GCM.open(box, using: key)
+            }
+        } catch {
+            return nil
+        }
     }
 
     private func hmac(secret: String, value: String) -> String {
@@ -447,29 +608,98 @@ final class PairingHost {
             .joined()
     }
 
+    private func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count {
+            diff |= ab[i] ^ bb[i]
+        }
+        return diff == 0
+    }
+
+    private static func randomHex(byteCount: Int) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        let status = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+        if status != errSecSuccess {
+            for i in 0..<byteCount { bytes[i] = UInt8.random(in: 0...255) }
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: - macOS Keychain Storage
+
+    private static func saveKeychainToken(_ token: String) {
+        deleteKeychainToken()
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: Data(token.utf8)
+        ]
+        SecItemAdd(query as CFDictionary, nil)
+    }
+
+    private static func loadKeychainToken() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func deleteKeychainToken() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    // MARK: - Encoding & File Path Helpers
+
     private func b64Encode(_ text: String) -> String {
-        Data(text.utf8).base64EncodedString()
+        b64EncodeData(Data(text.utf8))
+    }
+
+    private func b64EncodeData(_ data: Data) -> String {
+        data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
     }
 
     private func b64Decode(_ value: String) -> String? {
+        guard let data = b64DecodeData(value) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func b64DecodeData(_ value: String) -> Data? {
         var padded = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         while padded.count % 4 != 0 { padded.append("=") }
-        guard let data = Data(base64Encoded: padded) else { return nil }
-        return String(data: data, encoding: .utf8)
+        return Data(base64Encoded: padded)
     }
 
     private func uniqueDestinationURL(for rawName: String) -> URL {
         let sanitized = URL(fileURLWithPath: rawName).lastPathComponent
             .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
             .replacingOccurrences(of: ":", with: "_")
-        let finalName = sanitized.isEmpty ? "received-file" : sanitized
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeName = (sanitized.isEmpty || sanitized == "." || sanitized == "..") ? "received-file" : sanitized
         let folder = receivedFilesDirectory()
-        var candidate = folder.appendingPathComponent(finalName)
+        var candidate = folder.appendingPathComponent(safeName)
         let ext = candidate.pathExtension
-        let stem = ext.isEmpty ? finalName : String(finalName.dropLast(ext.count + 1))
+        let stem = ext.isEmpty ? safeName : String(safeName.dropLast(ext.count + 1))
         var counter = 1
         while FileManager.default.fileExists(atPath: candidate.path) {
             let nextName = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
@@ -480,7 +710,7 @@ final class PairingHost {
     }
 }
 
-/// Incremental TCP reader/writer for NWConnection supporting multi-GB streaming.
+/// Incremental TCP reader/writer for NWConnection supporting multi-GB AES-256-GCM chunked streaming.
 private final class BufferedConnection {
     private let connection: NWConnection
     private var buffer = Data()
@@ -562,18 +792,23 @@ private final class BufferedConnection {
         pump()
     }
 
-    func streamExact(
-        _ totalBytes: Int64,
+    /// Reads framed AES-256-GCM chunks: [4-byte BE combinedLen][12-byte IV + ciphertext + 16-byte tag]
+    /// with 8-byte BE chunkIndex as AAD, terminated by combinedLen == 0.
+    func streamEncryptedChunks(
+        expectedPlainBytes: Int64,
         initial: Data,
+        key: SymmetricKey,
         to fileHandle: FileHandle,
         onProgress: @escaping (Int64) -> Void,
         completion: @escaping (Bool) -> Void
     ) {
-        var received: Int64 = 0
-        var remaining = totalBytes
+        var pending = initial
+        var receivedPlain: Int64 = 0
+        var chunkIndex: UInt64 = 0
         var writeBuffer = Data()
         writeBuffer.reserveCapacity(2 * 1024 * 1024)
-        let flushThreshold = 1_048_576 // Flush to disk every 1 MB instead of every TCP packet
+        let flushThreshold = 1_048_576
+        let maxFrameLen = 262_144 + 28 + 64 // 256 KB plaintext + 12 IV + 16 tag + small margin
 
         func flushBuffer() -> Bool {
             guard !writeBuffer.isEmpty else { return true }
@@ -586,56 +821,93 @@ private final class BufferedConnection {
             }
         }
 
-        if !initial.isEmpty {
-            let toWrite = initial.prefix(Int(min(Int64(initial.count), remaining)))
-            writeBuffer.append(toWrite)
-            received += Int64(toWrite.count)
-            remaining -= Int64(toWrite.count)
-            onProgress(received)
-        }
-        if remaining <= 0 {
-            completion(flushBuffer())
-            return
-        }
-
-        func pump() {
-            if self.cancelled { completion(false); return }
+        func readAtLeast(_ needed: Int, then: @escaping (Bool) -> Void) {
+            if self.cancelled { then(false); return }
+            if pending.count >= needed { then(true); return }
             if self.paused {
-                self.resumeWork = { pump() }
+                self.resumeWork = { readAtLeast(needed, then: then) }
                 return
             }
-            let maxLen = Int(min(remaining, 524_288))
-            let minLen = Int(min(remaining, 65_536))
+            let missing = needed - pending.count
+            let minLen = min(missing, 65_536)
+            let maxLen = max(missing, 524_288)
             connection.receive(minimumIncompleteLength: minLen, maximumLength: maxLen) { data, _, isComplete, error in
-                if self.cancelled { completion(false); return }
+                if self.cancelled { then(false); return }
                 if let data, !data.isEmpty {
-                    let toWrite = data.prefix(Int(min(Int64(data.count), remaining)))
-                    writeBuffer.append(toWrite)
-                    received += Int64(toWrite.count)
-                    remaining -= Int64(toWrite.count)
-                    if writeBuffer.count >= flushThreshold || remaining <= 0 {
-                        guard flushBuffer() else {
-                            completion(false)
-                            return
-                        }
-                    }
-                    onProgress(received)
-                    if remaining <= 0 {
-                        completion(true)
+                    pending.append(data)
+                    if pending.count >= needed {
+                        then(true)
                         return
                     }
                 }
                 if isComplete || error != nil {
-                    completion(false)
+                    then(false)
                 } else {
-                    pump()
+                    readAtLeast(needed, then: then)
                 }
             }
         }
-        pump()
+
+        func nextFrame() {
+            readAtLeast(4) { ok in
+                guard ok else { completion(false); return }
+                let b0 = UInt32(pending[pending.startIndex])
+                let b1 = UInt32(pending[pending.startIndex + 1])
+                let b2 = UInt32(pending[pending.startIndex + 2])
+                let b3 = UInt32(pending[pending.startIndex + 3])
+                let frameLen = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+                pending.removeFirst(4)
+
+                if frameLen == 0 {
+                    guard receivedPlain == expectedPlainBytes else { completion(false); return }
+                    completion(flushBuffer())
+                    return
+                }
+                guard frameLen >= 28 && frameLen <= maxFrameLen else {
+                    completion(false)
+                    return
+                }
+
+                readAtLeast(frameLen) { bodyOk in
+                    guard bodyOk else { completion(false); return }
+                    let combined = Data(pending.prefix(frameLen))
+                    pending.removeFirst(frameLen)
+
+                    var bigIndex = chunkIndex.bigEndian
+                    let aad = Data(bytes: &bigIndex, count: 8)
+                    guard let box = try? AES.GCM.SealedBox(combined: combined),
+                          let plain = try? AES.GCM.open(box, using: key, authenticating: aad) else {
+                        completion(false)
+                        return
+                    }
+
+                    chunkIndex += 1
+                    receivedPlain += Int64(plain.count)
+                    if receivedPlain > expectedPlainBytes {
+                        completion(false)
+                        return
+                    }
+                    writeBuffer.append(plain)
+                    if writeBuffer.count >= flushThreshold {
+                        guard flushBuffer() else { completion(false); return }
+                    }
+                    onProgress(receivedPlain)
+                    nextFrame()
+                }
+            }
+        }
+
+        nextFrame()
     }
 
-    func sendHeaderAndStreamFile(header: Data, fileHandle: FileHandle, completion: @escaping (Bool) -> Void) {
+    func sendHeaderAndStreamEncryptedFile(
+        header: Data,
+        fileHandle: FileHandle,
+        key: SymmetricKey,
+        chunkSize: Int,
+        completion: @escaping (Bool) -> Void
+    ) {
+        var chunkIndex: UInt64 = 0
         connection.send(content: header, completion: .contentProcessed { [weak self] error in
             guard let self, error == nil else {
                 self?.connection.cancel()
@@ -643,13 +915,28 @@ private final class BufferedConnection {
                 return
             }
             func sendNextChunk() {
-                let chunk = fileHandle.readData(ofLength: 262_144)
-                if chunk.isEmpty {
-                    self.connection.cancel()
-                    completion(true)
+                let plain = fileHandle.readData(ofLength: chunkSize)
+                if plain.isEmpty {
+                    let eof = Data([0, 0, 0, 0])
+                    self.connection.send(content: eof, completion: .contentProcessed { endErr in
+                        self.connection.cancel()
+                        completion(endErr == nil)
+                    })
                     return
                 }
-                self.connection.send(content: chunk, completion: .contentProcessed { sendErr in
+                var bigIndex = chunkIndex.bigEndian
+                let aad = Data(bytes: &bigIndex, count: 8)
+                guard let sealed = try? AES.GCM.seal(plain, using: key, authenticating: aad),
+                      let combined = sealed.combined else {
+                    self.connection.cancel()
+                    completion(false)
+                    return
+                }
+                chunkIndex += 1
+                var lenBE = UInt32(combined.count).bigEndian
+                var frame = Data(bytes: &lenBE, count: 4)
+                frame.append(combined)
+                self.connection.send(content: frame, completion: .contentProcessed { sendErr in
                     if sendErr != nil {
                         self.connection.cancel()
                         completion(false)

@@ -145,8 +145,8 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         let openAction = UNNotificationAction(identifier: "OPEN_MIRROR", title: "Open Phone Mirror", options: [.foreground])
         let acceptCall = UNNotificationAction(identifier: "ACCEPT_CALL", title: "Accept Call", options: [])
         let declineCall = UNNotificationAction(identifier: "DECLINE_CALL", title: "Decline Call", options: [.destructive])
-        let msgCategory = UNNotificationCategory(identifier: "BRIDGE_PHONE_NOTIF", actions: [openAction], intentIdentifiers: [], options: [])
-        let callCategory = UNNotificationCategory(identifier: "BRIDGE_INCOMING_CALL", actions: [acceptCall, declineCall, openAction], intentIdentifiers: [], options: [])
+        let msgCategory = UNNotificationCategory(identifier: "NEARDOC_PHONE_NOTIF", actions: [openAction], intentIdentifiers: [], options: [])
+        let callCategory = UNNotificationCategory(identifier: "NEARDOC_INCOMING_CALL", actions: [acceptCall, declineCall, openAction], intentIdentifiers: [], options: [])
         center.setNotificationCategories([msgCategory, callCategory])
         center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, error in
             DispatchQueue.main.async {
@@ -161,11 +161,11 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         if isCall {
             content.title = title.isEmpty ? "Incoming Call" : "Incoming Call — \(title)"
             content.body = body.isEmpty ? "Accept or decline from your Mac." : body
-            content.categoryIdentifier = "BRIDGE_INCOMING_CALL"
+            content.categoryIdentifier = "NEARDOC_INCOMING_CALL"
         } else {
             content.title = title.isEmpty ? appName : "\(appName) — \(title)"
             content.body = body
-            content.categoryIdentifier = "BRIDGE_PHONE_NOTIF"
+            content.categoryIdentifier = "NEARDOC_PHONE_NOTIF"
         }
         content.sound = .default
         let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
@@ -237,7 +237,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         let mirrorRow2 = row([recordBtn, cameraBtn, floatBtn, logsBtn])
 
         screenOffCheckbox = NSButton(checkboxWithTitle: "Keep phone screen off while mirroring (convenience & battery)", target: self, action: #selector(screenOffCheckboxChanged))
-        screenOffCheckbox.state = UserDefaults.standard.bool(forKey: "bridge.keepScreenOff") ? .on : .off
+        screenOffCheckbox.state = UserDefaults.standard.bool(forKey: "neardoc.keepScreenOff") ? .on : .off
 
         let navHeader = sectionHeader("PHONE NAVIGATION — BUTTONS & SWIPE GESTURES")
         let backBtn = makeButton("◀ Back", action: #selector(sendBackKey))
@@ -573,6 +573,10 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     }
 
     @objc private func sendFileToPhone() {
+        if activePushProcess?.isRunning == true {
+            status.stringValue = "A USB file transfer is already in progress. Pause or stop it first."
+            return
+        }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
@@ -601,7 +605,9 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                         }
                         let remotePath = "/sdcard/Download/NearDoc/\(name)"
                         try self.runAdbPush(serial, localPath: url.path, remotePath: remotePath)
-                        _ = try? self.run(ToolLocator.adbPath(), ["-s", serial, "shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file://\(remotePath)"])
+                        let encodedPath = remotePath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? remotePath
+                        let shellSafeURI = "file://\(encodedPath)".replacingOccurrences(of: "'", with: "'\\''")
+                        _ = try? self.run(ToolLocator.adbPath(), ["-s", serial, "shell", "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d '\(shellSafeURI)'"])
                         sentNames.append(name)
                     }
                     let summary = sentNames.joined(separator: ", ")
@@ -684,7 +690,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
 
     @objc private func screenOffCheckboxChanged() {
         let keepOff = (screenOffCheckbox.state == .on)
-        UserDefaults.standard.set(keepOff, forKey: "bridge.keepScreenOff")
+        UserDefaults.standard.set(keepOff, forKey: "neardoc.keepScreenOff")
         if process?.isRunning == true, let mode = lastMirrorMode {
             status.stringValue = keepOff ? "Applying screen-off mode…" : "Turning phone screen back on…"
             if mode == "wifi" { connectWiFi() } else { connectUSB() }
@@ -1135,5 +1141,17 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
 
     @objc private func stopMirror() { process?.terminate(); process = nil; hideFloatingNav(); status.stringValue = "Mirroring stopped."; record("Mirror stopped by user") }
     @objc private func showLog() { let alert = NSAlert(); alert.messageText = "NearDoc diagnostic log"; alert.informativeText = log.joined(separator: "\n"); alert.addButton(withTitle: "Close"); alert.runModal() }
-    private func record(_ text: String) { let row = "\(ISO8601DateFormatter().string(from: Date()))  \(text)"; log.append(row); if log.count > 40 { log.removeFirst() } }
+    private func record(_ text: String) {
+        let row = "\(ISO8601DateFormatter().string(from: Date()))  \(text)"
+        if Thread.isMainThread {
+            log.append(row)
+            if log.count > 40 { log.removeFirst() }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.log.append(row)
+                if self.log.count > 40 { self.log.removeFirst() }
+            }
+        }
+    }
 }

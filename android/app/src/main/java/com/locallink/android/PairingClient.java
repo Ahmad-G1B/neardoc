@@ -10,6 +10,8 @@ import android.os.Build;
 import android.os.Environment;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
 import android.util.Base64;
 
 import java.io.BufferedOutputStream;
@@ -22,19 +24,38 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Locale;
 
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
 import javax.crypto.Mac;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Local-network authenticated client for NearDoc (QR pairing, file transfer, clipboard sync).
+ * Local-network authenticated & AES-256-GCM encrypted client for NearDoc
+ * (QR pairing, Android Keystore token storage, file transfer, clipboard sync, notifications).
  */
 final class PairingClient {
     private static final String PREFS = "neardoc_pair";
     private static final String KEY_HOST = "host";
+    private static final String KEY_PORT = "port";
+    private static final String KEY_TOKEN_ENC = "token_enc";
+    private static final String KEY_TOKEN_LEGACY = "token";
+    private static final String KEY_MAC_NAME = "mac_name";
+    private static final String KEYSTORE_ALIAS = "neardoc_master_key";
+
+    private static final int MAX_CLIPBOARD_CIPHER_BYTES = 1_048_576 + 64;
+    private static final int CHUNK_PLAIN_BYTES = 262_144; // 256 KB
+    private static final int MAX_FRAME_BYTES = CHUNK_PLAIN_BYTES + 28 + 64;
+
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static volatile boolean transferPaused = false;
     private static volatile boolean transferCancelled = false;
     private static volatile Socket activeTransferSocket = null;
@@ -60,9 +81,6 @@ final class PairingClient {
             try { s.close(); } catch (Exception ignored) { }
         }
     }
-    private static final String KEY_PORT = "port";
-    private static final String KEY_TOKEN = "token";
-    private static final String KEY_MAC_NAME = "mac_name";
 
     static final class PairedMac {
         final String host;
@@ -95,20 +113,28 @@ final class PairingClient {
 
     static PairedMac loadPaired(Context context) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (prefs.contains(KEY_TOKEN_LEGACY)) {
+            prefs.edit().remove(KEY_TOKEN_LEGACY).apply();
+        }
         String host = prefs.getString(KEY_HOST, null);
         int port = prefs.getInt(KEY_PORT, -1);
-        String token = prefs.getString(KEY_TOKEN, null);
+        String encToken = prefs.getString(KEY_TOKEN_ENC, null);
         String macName = prefs.getString(KEY_MAC_NAME, "Mac");
-        if (host == null || port <= 0 || token == null || token.isEmpty()) return null;
+        if (host == null || port <= 0 || encToken == null || encToken.isEmpty()) return null;
+        String token = decryptWithKeystore(encToken);
+        if (token == null || token.isEmpty()) return null;
         return new PairedMac(host, port, token, macName);
     }
 
     static void savePaired(Context context, PairedMac mac) {
+        String encToken = encryptWithKeystore(mac.token);
+        if (encToken == null) return;
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
+            .remove(KEY_TOKEN_LEGACY)
             .putString(KEY_HOST, mac.host)
             .putInt(KEY_PORT, mac.port)
-            .putString(KEY_TOKEN, mac.token)
+            .putString(KEY_TOKEN_ENC, encToken)
             .putString(KEY_MAC_NAME, mac.macName)
             .apply();
     }
@@ -124,24 +150,22 @@ final class PairingClient {
                 String proof = hmac(secret, "client:" + nonce);
                 String deviceName = Build.MANUFACTURER + " " + Build.MODEL;
                 OutputStream out = socket.getOutputStream();
-                out.write(("LB1 " + nonce + " " + proof + " " + b64Encode(deviceName) + "\n").getBytes(StandardCharsets.UTF_8));
+                out.write(("ND2 " + nonce + " " + proof + " " + b64Encode(deviceName) + "\n").getBytes(StandardCharsets.UTF_8));
                 out.flush();
 
                 InputStream in = socket.getInputStream();
                 String reply = readLineAscii(in);
                 String[] parts = reply == null ? new String[0] : reply.split(" ");
-                if (parts.length < 3 || !"OK".equals(parts[0])
-                        || !hmac(secret, "server:" + nonce + ":" + parts[1]).equals(parts[2])) {
+                if (parts.length < 5 || !"OK".equals(parts[0])
+                        || !constantTimeEqual(hmac(secret, "server:" + nonce + ":" + parts[1]), parts[2])) {
                     throw new SecurityException("The Mac could not be verified. Generate a fresh QR code and try again.");
                 }
-                if (parts.length >= 5) {
-                    String token = parts[3];
-                    String macName = b64Decode(parts[4]);
-                    savePaired(context, new PairedMac(host, port, token, macName));
-                    callback.onComplete(true, "Paired with " + macName + " (" + host + ":" + port + ").");
-                } else {
-                    callback.onComplete(true, "Paired with the Mac on your local network.");
-                }
+                byte[] pairKey = deriveKey(secret + ":pair:" + nonce + ":" + parts[1]);
+                byte[] tokenBytes = aesGcmDecrypt(b64DecodeBytes(parts[3]), pairKey, null);
+                String token = new String(tokenBytes, StandardCharsets.UTF_8);
+                String macName = b64Decode(parts[4]);
+                savePaired(context, new PairedMac(host, port, token, macName));
+                callback.onComplete(true, "Paired with " + macName + " (" + host + ":" + port + ", encrypted).");
             } catch (Exception error) {
                 callback.onComplete(false, "Pairing failed: " + describe(error));
             }
@@ -151,15 +175,16 @@ final class PairingClient {
     static void ping(PairedMac mac, StatusCallback callback) {
         new Thread(() -> {
             try (Socket socket = connect(mac.host, mac.port, 4_000)) {
+                String ts = nowSec();
                 String nonce = randomNonce();
-                String proof = hmac(mac.token, "PING:" + nonce);
+                String proof = hmac(mac.token, "PING:" + ts + ":" + nonce);
                 OutputStream out = socket.getOutputStream();
-                out.write(("PING " + nonce + " " + proof + "\n").getBytes(StandardCharsets.UTF_8));
+                out.write(("PING " + ts + " " + nonce + " " + proof + "\n").getBytes(StandardCharsets.UTF_8));
                 out.flush();
                 String reply = readLineAscii(socket.getInputStream());
                 if (reply != null && reply.startsWith("PONG ")) {
                     String macName = b64Decode(reply.substring(5).trim());
-                    callback.onComplete(true, "Connected to " + macName + " on local Wi-Fi.");
+                    callback.onComplete(true, "Connected to " + macName + " on local Wi-Fi (encrypted).");
                 } else {
                     callback.onComplete(false, "Mac rejected the session. Pair again with a new QR code.");
                 }
@@ -172,16 +197,18 @@ final class PairingClient {
     static void pushClipboard(PairedMac mac, String text, StatusCallback callback) {
         new Thread(() -> {
             try (Socket socket = connect(mac.host, mac.port, 8_000)) {
-                byte[] payload = text.getBytes(StandardCharsets.UTF_8);
+                byte[] plain = text.getBytes(StandardCharsets.UTF_8);
+                byte[] encrypted = aesGcmEncrypt(plain, sessionAesKey(mac.token), null);
+                String ts = nowSec();
                 String nonce = randomNonce();
-                String proof = hmac(mac.token, "CLIP_PUSH:" + nonce + ":" + payload.length);
+                String proof = hmac(mac.token, "CLIP_PUSH:" + ts + ":" + nonce + ":" + encrypted.length);
                 OutputStream out = new BufferedOutputStream(socket.getOutputStream());
-                out.write(("CLIP_PUSH " + nonce + " " + proof + " " + payload.length + "\n").getBytes(StandardCharsets.UTF_8));
-                out.write(payload);
+                out.write(("CLIP_PUSH " + ts + " " + nonce + " " + proof + " " + encrypted.length + "\n").getBytes(StandardCharsets.UTF_8));
+                out.write(encrypted);
                 out.flush();
                 String reply = readLineAscii(socket.getInputStream());
                 if ("OK".equals(reply)) {
-                    callback.onComplete(true, "Sent clipboard (" + text.length() + " chars) to " + mac.macName + ".");
+                    callback.onComplete(true, "Sent encrypted clipboard (" + text.length() + " chars) to " + mac.macName + ".");
                 } else {
                     callback.onComplete(false, "Mac declined clipboard update (" + reply + ").");
                 }
@@ -194,10 +221,11 @@ final class PairingClient {
     static void pullClipboard(PairedMac mac, TextCallback callback) {
         new Thread(() -> {
             try (Socket socket = connect(mac.host, mac.port, 8_000)) {
+                String ts = nowSec();
                 String nonce = randomNonce();
-                String proof = hmac(mac.token, "CLIP_PULL:" + nonce);
+                String proof = hmac(mac.token, "CLIP_PULL:" + ts + ":" + nonce);
                 OutputStream out = socket.getOutputStream();
-                out.write(("CLIP_PULL " + nonce + " " + proof + "\n").getBytes(StandardCharsets.UTF_8));
+                out.write(("CLIP_PULL " + ts + " " + nonce + " " + proof + "\n").getBytes(StandardCharsets.UTF_8));
                 out.flush();
                 InputStream in = socket.getInputStream();
                 String header = readLineAscii(in);
@@ -206,8 +234,13 @@ final class PairingClient {
                     return;
                 }
                 int len = Integer.parseInt(header.substring(3).trim());
-                byte[] bytes = readExact(in, len);
-                callback.onComplete(true, new String(bytes, StandardCharsets.UTF_8));
+                if (len < 28 || len > MAX_CLIPBOARD_CIPHER_BYTES) {
+                    callback.onComplete(false, "Invalid clipboard payload size.");
+                    return;
+                }
+                byte[] cipher = readExact(in, len);
+                byte[] plain = aesGcmDecrypt(cipher, sessionAesKey(mac.token), null);
+                callback.onComplete(true, new String(plain, StandardCharsets.UTF_8));
             } catch (Exception error) {
                 callback.onComplete(false, "Clipboard fetch failed: " + describe(error));
             }
@@ -217,22 +250,26 @@ final class PairingClient {
     static void pushNotification(PairedMac mac, String appName, String title, String body, String notifKey, boolean isCall) {
         new Thread(() -> {
             try (Socket socket = connect(mac.host, mac.port, 4_000)) {
+                String ts = nowSec();
                 String nonce = randomNonce();
-                String appB64 = b64Encode(appName);
-                String titleB64 = b64Encode(title);
-                String bodyB64 = b64Encode(body);
-                String keyB64 = b64Encode(notifKey == null ? "" : notifKey);
                 String kind = isCall ? "CALL" : "MSG";
-                String proof = hmac(mac.token, "NOTIF_PUSH:" + nonce + ":" + appB64 + ":" + titleB64 + ":" + bodyB64);
+                String packed = b64Encode(appName) + "\n"
+                    + b64Encode(title) + "\n"
+                    + b64Encode(body) + "\n"
+                    + b64Encode(notifKey == null ? "" : notifKey) + "\n"
+                    + kind;
+                byte[] encPayload = aesGcmEncrypt(packed.getBytes(StandardCharsets.UTF_8), sessionAesKey(mac.token), null);
+                String encB64 = b64EncodeBytes(encPayload);
+                String proof = hmac(mac.token, "NOTIF_PUSH:" + ts + ":" + nonce + ":" + encB64);
                 OutputStream out = socket.getOutputStream();
-                out.write(("NOTIF_PUSH " + nonce + " " + proof + " " + appB64 + " " + titleB64 + " " + bodyB64 + " " + keyB64 + " " + kind + "\n")
+                out.write(("NOTIF_PUSH " + ts + " " + nonce + " " + proof + " " + encB64 + "\n")
                     .getBytes(StandardCharsets.UTF_8));
                 out.flush();
                 readLineAscii(socket.getInputStream());
             } catch (Exception ignored) {
                 // Silent best-effort when Mac is asleep or NearDoc is closed.
             }
-        }, "BridgeNotifPush").start();
+        }, "NearDocNotifPush").start();
     }
 
     interface ProgressCallback {
@@ -251,7 +288,7 @@ final class PairingClient {
 
                 if (size < 0) {
                     callback.onProgress("Preparing " + name + "…");
-                    tempCopy = File.createTempFile("lb_upload_", ".tmp", context.getCacheDir());
+                    tempCopy = File.createTempFile("nd_upload_", ".tmp", context.getCacheDir());
                     try (InputStream src = resolver.openInputStream(uri);
                          OutputStream dst = new FileOutputStream(tempCopy)) {
                         if (src == null) throw new IOException("Cannot open selected file.");
@@ -264,6 +301,7 @@ final class PairingClient {
                     if (fileInput == null) throw new IOException("Cannot open selected file.");
                 }
 
+                byte[] key = sessionAesKey(mac.token);
                 String totalMb = String.format(Locale.ROOT, "%.1f", size / (1024.0 * 1024.0));
                 try (InputStream source = fileInput; Socket socket = connect(mac.host, mac.port, 15_000)) {
                     activeTransferSocket = socket;
@@ -271,14 +309,17 @@ final class PairingClient {
                     socket.setKeepAlive(true);
                     socket.setTcpNoDelay(true);
                     socket.setSendBufferSize(512 * 1024);
-                    String nonce = randomNonce();
-                    String encodedName = b64Encode(name);
-                    String proof = hmac(mac.token, "FILE_PUSH:" + nonce + ":" + encodedName + ":" + size);
-                    OutputStream out = new BufferedOutputStream(socket.getOutputStream(), 262_144);
-                    out.write(("FILE_PUSH " + nonce + " " + proof + " " + encodedName + " " + size + "\n").getBytes(StandardCharsets.UTF_8));
 
-                    byte[] buf = new byte[262_144];
+                    String ts = nowSec();
+                    String nonce = randomNonce();
+                    String encNameB64 = b64EncodeBytes(aesGcmEncrypt(name.getBytes(StandardCharsets.UTF_8), key, null));
+                    String proof = hmac(mac.token, "FILE_PUSH:" + ts + ":" + nonce + ":" + encNameB64 + ":" + size);
+                    OutputStream out = new BufferedOutputStream(socket.getOutputStream(), 262_144);
+                    out.write(("FILE_PUSH " + ts + " " + nonce + " " + proof + " " + encNameB64 + " " + size + "\n").getBytes(StandardCharsets.UTF_8));
+
+                    byte[] buf = new byte[CHUNK_PLAIN_BYTES];
                     long sent = 0;
+                    long chunkIndex = 0;
                     long lastReport = 0;
                     boolean reportedPause = false;
                     int n;
@@ -296,16 +337,26 @@ final class PairingClient {
                             return;
                         }
                         reportedPause = false;
-                        out.write(buf, 0, n);
+
+                        byte[] plainSlice = (n == buf.length) ? buf : java.util.Arrays.copyOf(buf, n);
+                        byte[] aad = ByteBuffer.allocate(8).putLong(chunkIndex).array();
+                        byte[] combined = aesGcmEncrypt(plainSlice, key, aad);
+                        chunkIndex++;
+
+                        writeIntBE(out, combined.length);
+                        out.write(combined);
+
                         sent += n;
                         long now = System.currentTimeMillis();
                         if (now - lastReport >= 500) {
                             lastReport = now;
                             String sentMb = String.format(Locale.ROOT, "%.1f", sent / (1024.0 * 1024.0));
                             int pct = size > 0 ? (int) ((sent * 100L) / size) : 100;
-                            callback.onProgress("Sending " + name + ": " + sentMb + " / " + totalMb + " MB (" + pct + "%)…");
+                            callback.onProgress("Sending " + name + " (encrypted): " + sentMb + " / " + totalMb + " MB (" + pct + "%)…");
                         }
                     }
+                    // End-of-stream marker
+                    writeIntBE(out, 0);
                     out.flush();
                     callback.onProgress("Finalizing " + name + " on " + mac.macName + "…");
 
@@ -332,10 +383,11 @@ final class PairingClient {
     static void pollPending(Context context, PairedMac mac, PendingCallback callback) {
         new Thread(() -> {
             try (Socket socket = connect(mac.host, mac.port, 3_500)) {
+                String ts = nowSec();
                 String nonce = randomNonce();
-                String proof = hmac(mac.token, "PENDING:" + nonce);
+                String proof = hmac(mac.token, "PENDING:" + ts + ":" + nonce);
                 OutputStream out = socket.getOutputStream();
-                out.write(("PENDING " + nonce + " " + proof + "\n").getBytes(StandardCharsets.UTF_8));
+                out.write(("PENDING " + ts + " " + nonce + " " + proof + "\n").getBytes(StandardCharsets.UTF_8));
                 out.flush();
                 InputStream in = socket.getInputStream();
                 String header = readLineAscii(in);
@@ -344,13 +396,20 @@ final class PairingClient {
                     return;
                 }
                 String[] parts = header.split(" ");
+                byte[] key = sessionAesKey(mac.token);
                 if (parts.length >= 3 && "CLIP".equals(parts[0])) {
                     int len = Integer.parseInt(parts[2]);
-                    byte[] bytes = readExact(in, len);
-                    callback.onClipboardReceived(new String(bytes, StandardCharsets.UTF_8));
+                    if (len < 28 || len > MAX_CLIPBOARD_CIPHER_BYTES) {
+                        callback.onError("Invalid clipboard payload size.");
+                        return;
+                    }
+                    byte[] cipher = readExact(in, len);
+                    byte[] plain = aesGcmDecrypt(cipher, key, null);
+                    callback.onClipboardReceived(new String(plain, StandardCharsets.UTF_8));
                 } else if (parts.length >= 4 && "FILE".equals(parts[0])) {
                     String fileId = parts[1];
-                    String fileName = b64Decode(parts[2]);
+                    byte[] plainName = aesGcmDecrypt(b64DecodeBytes(parts[2]), key, null);
+                    String fileName = sanitizeFileName(new String(plainName, StandardCharsets.UTF_8));
                     downloadFileFromMac(context, mac, fileId, fileName, callback);
                 } else {
                     callback.onNone();
@@ -364,10 +423,11 @@ final class PairingClient {
     private static void downloadFileFromMac(Context context, PairedMac mac, String fileId, String fileName, PendingCallback callback) {
         try (Socket socket = connect(mac.host, mac.port, 15_000)) {
             socket.setSoTimeout(60_000);
+            String ts = nowSec();
             String nonce = randomNonce();
-            String proof = hmac(mac.token, "FILE_PULL:" + nonce + ":" + fileId);
+            String proof = hmac(mac.token, "FILE_PULL:" + ts + ":" + nonce + ":" + fileId);
             OutputStream out = socket.getOutputStream();
-            out.write(("FILE_PULL " + nonce + " " + proof + " " + fileId + "\n").getBytes(StandardCharsets.UTF_8));
+            out.write(("FILE_PULL " + ts + " " + nonce + " " + proof + " " + fileId + "\n").getBytes(StandardCharsets.UTF_8));
             out.flush();
 
             InputStream in = socket.getInputStream();
@@ -376,15 +436,16 @@ final class PairingClient {
                 callback.onError("Could not download " + fileName + " (" + header + ").");
                 return;
             }
-            long totalBytes = Long.parseLong(header.substring(3).trim());
-            saveToDownloads(context, fileName, in, totalBytes);
+            long expectedPlainBytes = Long.parseLong(header.substring(3).trim());
+            saveEncryptedToDownloads(context, fileName, in, expectedPlainBytes, sessionAesKey(mac.token));
             callback.onFileReceived(fileName);
         } catch (Exception error) {
             callback.onError("Download failed for " + fileName + ": " + describe(error));
         }
     }
 
-    private static void saveToDownloads(Context context, String fileName, InputStream in, long totalBytes) throws IOException {
+    private static void saveEncryptedToDownloads(Context context, String rawName, InputStream in, long expectedPlainBytes, byte[] key) throws Exception {
+        String fileName = sanitizeFileName(rawName);
         ContentResolver resolver = context.getContentResolver();
         ContentValues values = new ContentValues();
         values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
@@ -396,17 +457,29 @@ final class PairingClient {
 
         try (OutputStream out = resolver.openOutputStream(uri)) {
             if (out == null) throw new IOException("Could not open Downloads output stream.");
-            byte[] buf = new byte[65_536];
-            long remaining = totalBytes;
-            while (remaining > 0) {
-                int toRead = (int) Math.min(buf.length, remaining);
-                int n = in.read(buf, 0, toRead);
-                if (n < 0) throw new IOException("Unexpected end of stream.");
-                out.write(buf, 0, n);
-                remaining -= n;
+            long receivedPlain = 0;
+            long chunkIndex = 0;
+            while (true) {
+                int frameLen = readIntBE(in);
+                if (frameLen == 0) break;
+                if (frameLen < 28 || frameLen > MAX_FRAME_BYTES) {
+                    throw new IOException("Invalid encrypted frame size: " + frameLen);
+                }
+                byte[] combined = readExact(in, frameLen);
+                byte[] aad = ByteBuffer.allocate(8).putLong(chunkIndex).array();
+                byte[] plain = aesGcmDecrypt(combined, key, aad);
+                chunkIndex++;
+                receivedPlain += plain.length;
+                if (receivedPlain > expectedPlainBytes) {
+                    throw new IOException("Received more bytes than declared.");
+                }
+                out.write(plain);
+            }
+            if (receivedPlain != expectedPlainBytes) {
+                throw new IOException("Incomplete encrypted file transfer.");
             }
             out.flush();
-        } catch (IOException error) {
+        } catch (Exception error) {
             resolver.delete(uri, null, null);
             throw error;
         }
@@ -416,11 +489,124 @@ final class PairingClient {
         resolver.update(uri, done, null, null);
     }
 
+    // MARK: - Android Keystore Helpers
+
+    private static SecretKey getOrCreateKeystoreKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (ks.containsAlias(KEYSTORE_ALIAS)) {
+            KeyStore.Entry entry = ks.getEntry(KEYSTORE_ALIAS, null);
+            if (entry instanceof KeyStore.SecretKeyEntry) {
+                return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+            }
+        }
+        KeyGenerator keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        keyGen.init(new KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT
+            )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build());
+        return keyGen.generateKey();
+    }
+
+    private static String encryptWithKeystore(String plainText) {
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKeystoreKey());
+            byte[] iv = cipher.getIV();
+            byte[] ct = cipher.doFinal(plainText.getBytes(StandardCharsets.UTF_8));
+            byte[] combined = new byte[iv.length + ct.length];
+            System.arraycopy(iv, 0, combined, 0, iv.length);
+            System.arraycopy(ct, 0, combined, iv.length, ct.length);
+            return b64EncodeBytes(combined);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static String decryptWithKeystore(String b64) {
+        try {
+            byte[] combined = b64DecodeBytes(b64);
+            if (combined.length < 28) return null;
+            byte[] iv = java.util.Arrays.copyOfRange(combined, 0, 12);
+            byte[] ct = java.util.Arrays.copyOfRange(combined, 12, combined.length);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKeystoreKey(), new GCMParameterSpec(128, iv));
+            return new String(cipher.doFinal(ct), StandardCharsets.UTF_8);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    // MARK: - Crypto & Protocol Helpers
+
+    private static byte[] sessionAesKey(String token) throws Exception {
+        return deriveKey(token + ":aes-gcm-v2");
+    }
+
+    private static byte[] deriveKey(String material) throws Exception {
+        return MessageDigest.getInstance("SHA-256").digest(material.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static byte[] aesGcmEncrypt(byte[] plain, byte[] keyBytes, byte[] aad) throws Exception {
+        byte[] iv = new byte[12];
+        SECURE_RANDOM.nextBytes(iv);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new GCMParameterSpec(128, iv));
+        if (aad != null) cipher.updateAAD(aad);
+        byte[] ct = cipher.doFinal(plain);
+        byte[] combined = new byte[12 + ct.length];
+        System.arraycopy(iv, 0, combined, 0, 12);
+        System.arraycopy(ct, 0, combined, 12, ct.length);
+        return combined;
+    }
+
+    private static byte[] aesGcmDecrypt(byte[] combined, byte[] keyBytes, byte[] aad) throws Exception {
+        if (combined.length < 28) throw new SecurityException("Invalid ciphertext");
+        byte[] iv = java.util.Arrays.copyOfRange(combined, 0, 12);
+        byte[] ct = java.util.Arrays.copyOfRange(combined, 12, combined.length);
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new GCMParameterSpec(128, iv));
+        if (aad != null) cipher.updateAAD(aad);
+        return cipher.doFinal(ct);
+    }
+
+    private static boolean constantTimeEqual(String a, String b) {
+        if (a == null || b == null) return false;
+        return MessageDigest.isEqual(a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String nowSec() {
+        return String.valueOf(System.currentTimeMillis() / 1000L);
+    }
+
+    private static String sanitizeFileName(String raw) {
+        if (raw == null) return "received-file";
+        String name = raw.replace('/', '_').replace('\\', '_').replace(':', '_').replaceAll("[\\p{Cntrl}]", "").trim();
+        while (name.startsWith(".")) name = name.substring(1);
+        return name.isEmpty() ? "received-file" : name;
+    }
+
     private static Socket connect(String host, int port, int timeoutMs) throws IOException {
         Socket socket = new Socket();
         socket.connect(new InetSocketAddress(host, port), timeoutMs);
         socket.setSoTimeout(timeoutMs);
         return socket;
+    }
+
+    private static void writeIntBE(OutputStream out, int value) throws IOException {
+        out.write((value >>> 24) & 0xFF);
+        out.write((value >>> 16) & 0xFF);
+        out.write((value >>> 8) & 0xFF);
+        out.write(value & 0xFF);
+    }
+
+    private static int readIntBE(InputStream in) throws IOException {
+        byte[] b = readExact(in, 4);
+        return ((b[0] & 0xFF) << 24) | ((b[1] & 0xFF) << 16) | ((b[2] & 0xFF) << 8) | (b[3] & 0xFF);
     }
 
     private static String readLineAscii(InputStream in) throws IOException {
@@ -486,7 +672,7 @@ final class PairingClient {
 
     private static String randomNonce() {
         byte[] bytes = new byte[16];
-        new SecureRandom().nextBytes(bytes);
+        SECURE_RANDOM.nextBytes(bytes);
         return hex(bytes);
     }
 
@@ -503,11 +689,19 @@ final class PairingClient {
     }
 
     private static String b64Encode(String text) {
-        return Base64.encodeToString(text.getBytes(StandardCharsets.UTF_8), Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+        return b64EncodeBytes(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String b64EncodeBytes(byte[] bytes) {
+        return Base64.encodeToString(bytes, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
     }
 
     private static String b64Decode(String value) {
-        return new String(Base64.decode(value, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP), StandardCharsets.UTF_8);
+        return new String(b64DecodeBytes(value), StandardCharsets.UTF_8);
+    }
+
+    private static byte[] b64DecodeBytes(String value) {
+        return Base64.decode(value, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
     }
 
     private static String describe(Exception error) {

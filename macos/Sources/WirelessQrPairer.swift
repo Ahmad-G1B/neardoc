@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Implements Android 11+ Wireless Debugging QR code pairing (`WIFI:T:ADB;S:...;P:...;;`)
 /// using macOS Bonjour (NetServiceBrowser) + `adb mdns services` fallback.
@@ -25,8 +26,8 @@ final class WirelessQrPairer: NSObject, NetServiceBrowserDelegate, NetServiceDel
     func start() {
         stop(clearQR: false)
         pairingTriggered = false
-        serviceName = "bridge-adb-" + String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
-        password = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16))
+        serviceName = "neardoc-adb-" + Self.randomHex(byteCount: 4)
+        password = Self.randomHex(byteCount: 12)
 
         let payload = "WIFI:T:ADB;S:\(serviceName);P:\(password);;"
         onQrPayload?(payload)
@@ -140,5 +141,13 @@ final class WirelessQrPairer: NSObject, NetServiceBrowserDelegate, NetServiceDel
             let res = getnameinfo(sockaddrPtr, socklen_t(addressData.count), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
             return res == 0 ? String(cString: host) : nil
         }
+    }
+
+    private static func randomHex(byteCount: Int) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        if SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes) != errSecSuccess {
+            for i in 0..<byteCount { bytes[i] = UInt8.random(in: 0...255) }
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
     }
 }

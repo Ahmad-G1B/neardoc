@@ -58,7 +58,7 @@ echo "Compiling NearDoc.app..."
 swiftc \
   -module-cache-path "$ROOT/build/module-cache" \
   -parse-as-library \
-  -framework AppKit -framework CoreImage -framework Network -framework CryptoKit -framework UserNotifications -framework UniformTypeIdentifiers \
+  -framework AppKit -framework CoreImage -framework Network -framework CryptoKit -framework Security -framework UserNotifications -framework UniformTypeIdentifiers \
   "$ROOT/macos/Sources/ToolLocator.swift" \
   "$ROOT/macos/Sources/PairingHost.swift" \
   "$ROOT/macos/Sources/PhoneFilesPanel.swift" \

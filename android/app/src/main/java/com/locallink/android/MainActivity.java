@@ -101,14 +101,18 @@ public final class MainActivity extends AppCompatActivity {
                 return;
             }
             String[] fields = contents.trim().split("\\|", -1);
-            if (fields.length != 4 || !"LB1".equals(fields[0])) {
-                showStatus("That QR code is not a NearDoc pairing code.");
+            if (fields.length != 4 || !"ND2".equals(fields[0]) || fields[1].isEmpty() || fields[3].length() < 32) {
+                showStatus("That QR code is not a valid NearDoc pairing code. Generate a fresh QR on your Mac.");
                 LocalLog.add(this, "Rejected unrecognized QR code");
                 return;
             }
             final int port;
             try { port = Integer.parseInt(fields[2]); }
             catch (NumberFormatException error) { showStatus("The QR code has an invalid port."); return; }
+            if (port < 1 || port > 65535) {
+                showStatus("The QR code has an out-of-range port.");
+                return;
+            }
 
             showStatus("Pairing with Mac on your local network…");
             LocalLog.add(this, "QR pairing started for " + fields[1] + ":" + port);

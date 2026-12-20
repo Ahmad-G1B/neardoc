@@ -262,7 +262,30 @@ final class PhoneFilesPanel: NSObject, NSTableViewDataSource, NSTableViewDelegat
         }
     }
 
+    private func uniqueDestinationURL(for rawName: String) -> URL {
+        let sanitized = URL(fileURLWithPath: rawName).lastPathComponent
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        let safeName = (sanitized.isEmpty || sanitized == "." || sanitized == "..") ? "phone-file" : sanitized
+        let folder = receivedDirProvider()
+        var candidate = folder.appendingPathComponent(safeName)
+        let ext = candidate.pathExtension
+        let stem = ext.isEmpty ? safeName : String(safeName.dropLast(ext.count + 1))
+        var counter = 1
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            let nextName = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
+            candidate = folder.appendingPathComponent(nextName)
+            counter += 1
+        }
+        return candidate
+    }
+
     @objc private func saveSelectedToMac() {
+        if activePullProcess?.isRunning == true {
+            statusLabel.stringValue = "A transfer is already in progress. Pause or stop it first."
+            return
+        }
         let rows = tableView.selectedRowIndexes
         guard !rows.isEmpty else {
             statusLabel.stringValue = "Select one or more files first (or drag any row into Finder)."
@@ -284,7 +307,7 @@ final class PhoneFilesPanel: NSObject, NSTableViewDataSource, NSTableViewDelegat
                     DispatchQueue.main.async {
                         self.statusLabel.stringValue = "Copying (\(i + 1)/\(chosen.count)): \(item.name)…"
                     }
-                    let dest = self.receivedDirProvider().appendingPathComponent(item.name)
+                    let dest = self.uniqueDestinationURL(for: item.name)
                     try self.runPull(serial, remotePath: item.remotePath, localPath: dest.path)
                     savedURLs.append(dest)
                 }
