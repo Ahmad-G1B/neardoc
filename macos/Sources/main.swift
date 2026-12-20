@@ -1095,22 +1095,26 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         let preset = qualityPresetPopup?.indexOfSelectedItem ?? 0
         switch preset {
         case 1: // Crisp (1440p)
-            return ["--max-size=1440", "--video-bit-rate=\(isWifi ? "8M" : "12M")", "--max-fps=60", "--video-codec=h264"]
+            return ["--max-size=1440", "--video-bit-rate=\(isWifi ? "6M" : "12M")", "--max-fps=60", "--video-codec=h264"]
         case 2: // Low-bandwidth
             return ["--max-size=720", "--video-bit-rate=2M", "--max-fps=30", "--video-codec=h264"]
         default: // Balanced
             return isWifi
-                ? ["--max-size=1024", "--video-bit-rate=4M", "--max-fps=60", "--video-codec=h264"]
+                ? ["--max-size=1024", "--video-bit-rate=3M", "--max-fps=45", "--video-codec=h264"]
                 : ["--max-size=1280", "--video-bit-rate=8M", "--max-fps=60", "--video-codec=h264"]
         }
     }
 
     private func mirrorAudioFlags(isWifi: Bool) -> [String] {
-        if audioForwardCheckbox?.state == .on {
-            let bufferMs = isWifi ? "200" : "150"
-            return ["--audio-source=output", "--audio-codec=opus", "--audio-bit-rate=192K", "--audio-buffer=\(bufferMs)", "--audio-output-buffer=20"]
+        guard audioForwardCheckbox?.state == .on else {
+            return ["--no-audio"]
         }
-        return ["--no-audio"]
+        if isWifi {
+            // Over Wi-Fi, AAC at 128K with a 350ms jitter buffer and SDL's native output buffer
+            // prevents packet-retransmission underflows and resampling pitch distortion.
+            return ["--audio-source=output", "--audio-codec=aac", "--audio-bit-rate=128K", "--audio-buffer=350"]
+        }
+        return ["--audio-source=output", "--audio-codec=opus", "--audio-bit-rate=192K", "--audio-buffer=150"]
     }
 
     private func mirrorConvenienceFlags() -> [String] {
@@ -1163,6 +1167,8 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     }
 
     private func pollPhoneStatus() {
+        // Avoid running dumpsys over wireless ADB while a Wi-Fi mirror is streaming audio.
+        if process?.isRunning == true && lastMirrorMode == "wifi" { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             guard let serial = self.activeAdbSerial() else {
