@@ -362,6 +362,17 @@ public final class MainActivity extends AppCompatActivity {
         });
         root.addView(notifAccess, fullWidthParams(6));
 
+        Button batterySettings = actionButton("Keep Wi-Fi Alive (Battery Settings)", v -> {
+            try {
+                Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", getPackageName(), null));
+                startActivity(intent);
+            } catch (Exception error) {
+                showStatus("Could not open NearDoc battery settings.");
+            }
+        });
+        root.addView(batterySettings, fullWidthParams(6));
+
         Button developer = actionButton("Open Developer options (USB mirroring)", v -> {
             try { startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)); }
             catch (Exception error) { showStatus("Could not open Developer options."); }

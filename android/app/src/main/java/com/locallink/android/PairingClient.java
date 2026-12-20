@@ -5,6 +5,9 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -56,9 +59,14 @@ final class PairingClient {
     private static final int MAX_FRAME_BYTES = CHUNK_PLAIN_BYTES + 28 + 64;
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static volatile Context appContext = null;
     private static volatile boolean transferPaused = false;
     private static volatile boolean transferCancelled = false;
     private static volatile Socket activeTransferSocket = null;
+
+    static void init(Context context) {
+        if (context != null) appContext = context.getApplicationContext();
+    }
 
     static void resetTransferControls() {
         transferPaused = false;
@@ -112,6 +120,7 @@ final class PairingClient {
     }
 
     static PairedMac loadPaired(Context context) {
+        init(context);
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         if (prefs.contains(KEY_TOKEN_LEGACY)) {
             prefs.edit().remove(KEY_TOKEN_LEGACY).apply();
@@ -144,6 +153,7 @@ final class PairingClient {
     }
 
     static void verify(Context context, String host, int port, String secret, StatusCallback callback) {
+        init(context);
         new Thread(() -> {
             try (Socket socket = connect(host, port, 8_000)) {
                 String nonce = randomNonce();
@@ -590,8 +600,37 @@ final class PairingClient {
         return name.isEmpty() ? "received-file" : name;
     }
 
+    private static Network findActiveWifiNetwork() {
+        Context ctx = appContext;
+        if (ctx == null) return null;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return null;
+            Network[] networks = cm.getAllNetworks();
+            if (networks == null) return null;
+            for (Network net : networks) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    return net;
+                }
+            }
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
     private static Socket connect(String host, int port, int timeoutMs) throws IOException {
-        Socket socket = new Socket();
+        Socket socket = null;
+        Network wifi = findActiveWifiNetwork();
+        if (wifi != null) {
+            try {
+                socket = wifi.getSocketFactory().createSocket();
+            } catch (Throwable ignored) {
+                socket = null;
+            }
+        }
+        if (socket == null) {
+            socket = new Socket();
+        }
         socket.connect(new InetSocketAddress(host, port), timeoutMs);
         socket.setSoTimeout(timeoutMs);
         return socket;
