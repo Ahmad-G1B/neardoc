@@ -48,6 +48,136 @@ private final class PillView: NSView {
     }
 }
 
+private final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+private enum NavBarDock: String, CaseIterable {
+    case bottom
+    case top
+    case left
+    case right
+
+    var menuTitle: String {
+        switch self {
+        case .bottom: return "Bottom (Horizontal)"
+        case .top: return "Top (Horizontal)"
+        case .left: return "Left Side (Vertical)"
+        case .right: return "Right Side (Vertical)"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .bottom: return "Bottom"
+        case .top: return "Top"
+        case .left: return "Left"
+        case .right: return "Right"
+        }
+    }
+
+    var isVertical: Bool { self == .left || self == .right }
+}
+
+private enum NavControlItem: String, CaseIterable {
+    case back
+    case home
+    case recents
+    case close
+    case notifs
+    case panel
+    case files
+    case screenshot
+    case audio
+    case screenOff
+    case volUp
+    case volDown
+    case sendFile
+    case clipboard
+    case answer
+    case decline
+    case power
+
+    static let defaultItems: [NavControlItem] = [
+        .back, .home, .recents, .close, .notifs, .panel, .files,
+        .screenshot, .audio, .screenOff, .answer, .decline, .power
+    ]
+
+    var shortLabel: String {
+        switch self {
+        case .back: return "Back"
+        case .home: return "Home"
+        case .recents: return "Recents"
+        case .close: return "Close"
+        case .notifs: return "Notifs"
+        case .panel: return "Panel"
+        case .files: return "Files"
+        case .screenshot: return "Shot"
+        case .audio: return "Audio"
+        case .screenOff: return "Screen Off"
+        case .volUp: return "Vol +"
+        case .volDown: return "Vol −"
+        case .sendFile: return "Send"
+        case .clipboard: return "Clip"
+        case .answer: return "Answer"
+        case .decline: return "Decline"
+        case .power: return "Power"
+        }
+    }
+
+    var fullLabel: String {
+        switch self {
+        case .back: return "Back"
+        case .home: return "Home"
+        case .recents: return "Recents"
+        case .close: return "Close App"
+        case .notifs: return "Notifications"
+        case .panel: return "Quick Panel"
+        case .files: return "Phone Files"
+        case .screenshot: return "Take Screenshot"
+        case .audio: return "Audio / Mute"
+        case .screenOff: return "Keep Screen Off"
+        case .volUp: return "Volume Up"
+        case .volDown: return "Volume Down"
+        case .sendFile: return "Send File…"
+        case .clipboard: return "Sync Clipboard"
+        case .answer: return "Answer Call"
+        case .decline: return "Decline / End Call"
+        case .power: return "Wake / Sleep (Power)"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .back: return "chevron.left"
+        case .home: return "circle"
+        case .recents: return "square.on.square"
+        case .close: return "xmark"
+        case .notifs: return "bell.fill"
+        case .panel: return "slider.horizontal.3"
+        case .files: return "folder.fill"
+        case .screenshot: return "camera.viewfinder"
+        case .audio: return "speaker.wave.2.fill"
+        case .screenOff: return "moon.fill"
+        case .volUp: return "speaker.wave.3.fill"
+        case .volDown: return "speaker.wave.1.fill"
+        case .sendFile: return "paperplane.fill"
+        case .clipboard: return "doc.on.clipboard"
+        case .answer: return "phone.fill"
+        case .decline: return "phone.down.fill"
+        case .power: return "power"
+        }
+    }
+
+    var tint: NSColor? {
+        switch self {
+        case .answer: return .systemGreen
+        case .decline: return .systemRed
+        default: return nil
+        }
+    }
+}
+
 @main
 final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     static var retained: NearDocApp?
@@ -84,6 +214,16 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     private var navActionButtons: [NSButton] = []
     private var navToggleButton: NSButton?
     private var navAudioButton: NSButton?
+    private var navScreenOffButton: NSButton?
+    private var navCustomizeButton: NSButton?
+    private var navCustomizePanel: NSPanel?
+    private var navCustomizeListStack: NSStackView?
+    private var navCustomizeDockSeg: NSSegmentedControl?
+    private var navCustomizeCompactCheck: NSButton?
+    private var navDock: NavBarDock = .bottom
+    private var navCompactIcons = false
+    private var navEnabledItems: [NavControlItem] = NavControlItem.defaultItems
+    private var navPrefsLoaded = false
     private var statusItem: NSStatusItem?
     private var menuStatusLine: NSMenuItem?
     private var phoneStatusTimer: Timer?
@@ -689,10 +829,25 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     private func updateFloatingAudioButton() {
         guard let btn = navAudioButton else { return }
         let on = (audioForwardCheckbox?.state == .on)
-        btn.title = on ? "Audio" : "Muted"
+        let label = on ? "Audio" : "Muted"
+        btn.title = navCompactIcons ? "" : label
+        btn.imagePosition = navCompactIcons ? .imageOnly : .imageLeading
+        btn.toolTip = on ? "Mute Mac Audio" : "Play Phone Audio on Mac"
         let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-        btn.image = NSImage(systemSymbolName: on ? "speaker.wave.2.fill" : "speaker.slash.fill", accessibilityDescription: btn.title)?.withSymbolConfiguration(cfg)
+        btn.image = NSImage(systemSymbolName: on ? "speaker.wave.2.fill" : "speaker.slash.fill", accessibilityDescription: label)?.withSymbolConfiguration(cfg)
         btn.contentTintColor = on ? nil : .secondaryLabelColor
+    }
+
+    private func updateFloatingScreenOffButton() {
+        guard let btn = navScreenOffButton else { return }
+        let on = (screenOffCheckbox?.state == .on)
+        let label = on ? "Screen Off" : "Screen On"
+        btn.title = navCompactIcons ? "" : label
+        btn.imagePosition = navCompactIcons ? .imageOnly : .imageLeading
+        btn.toolTip = on ? "Phone screen kept off (click to wake)" : "Keep phone screen off while mirroring"
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        btn.image = NSImage(systemSymbolName: on ? "moon.fill" : "sun.max.fill", accessibilityDescription: label)?.withSymbolConfiguration(cfg)
+        btn.contentTintColor = on ? .systemIndigo : nil
     }
 
     private func setQRVisible(_ visible: Bool, image: NSImage? = nil, hint: String? = nil) {
@@ -820,6 +975,8 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     @objc private func sendHomeKey() { sendKeyEvent(3, label: "Home") }
     @objc private func sendRecentsKey() { sendKeyEvent(187, label: "Recents") }
     @objc private func sendPowerKey() { sendKeyEvent(26, label: "Wake / Sleep") }
+    @objc private func sendVolumeUp() { sendKeyEvent(24, label: "Volume Up") }
+    @objc private func sendVolumeDown() { sendKeyEvent(25, label: "Volume Down") }
     @objc private func acceptCall() { sendKeyEvent(5, label: "Accept Call") }
     @objc private func declineCall() { sendKeyEvent(6, label: "Decline / End Call") }
 
@@ -1066,10 +1223,16 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     @objc private func screenOffCheckboxChanged() {
         let keepOff = (screenOffCheckbox.state == .on)
         UserDefaults.standard.set(keepOff, forKey: "neardoc.keepScreenOff")
+        updateFloatingScreenOffButton()
         if process?.isRunning == true, let mode = lastMirrorMode {
             status.stringValue = keepOff ? "Applying screen-off mode…" : "Turning phone screen back on…"
             if mode == "wifi" { connectWiFi() } else { connectUSB() }
         }
+    }
+
+    @objc private func toggleFloatingScreenOff() {
+        screenOffCheckbox.state = (screenOffCheckbox.state == .on) ? .off : .on
+        screenOffCheckboxChanged()
     }
 
     @objc private func qualityPresetChanged() {
@@ -1798,14 +1961,69 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     }
 
 
+    private func loadNavPreferencesIfNeeded() {
+        guard !navPrefsLoaded else { return }
+        navPrefsLoaded = true
+        if let rawDock = UserDefaults.standard.string(forKey: "neardoc.nav.dock"),
+           let parsedDock = NavBarDock(rawValue: rawDock) {
+            navDock = parsedDock
+        }
+        navCompactIcons = UserDefaults.standard.bool(forKey: "neardoc.nav.compact")
+        if let savedRaw = UserDefaults.standard.stringArray(forKey: "neardoc.nav.items") {
+            let parsed = savedRaw.compactMap { NavControlItem(rawValue: $0) }
+            if !parsed.isEmpty { navEnabledItems = parsed }
+        }
+    }
+
+    private func saveNavPreferences() {
+        UserDefaults.standard.set(navDock.rawValue, forKey: "neardoc.nav.dock")
+        UserDefaults.standard.set(navCompactIcons, forKey: "neardoc.nav.compact")
+        UserDefaults.standard.set(navEnabledItems.map(\.rawValue), forKey: "neardoc.nav.items")
+    }
+
+    private func selector(for item: NavControlItem) -> Selector {
+        switch item {
+        case .back: return #selector(sendBackKey)
+        case .home: return #selector(sendHomeKey)
+        case .recents: return #selector(sendRecentsKey)
+        case .close: return #selector(swipeCloseAppGesture)
+        case .notifs: return #selector(openNotifications)
+        case .panel: return #selector(openQuickPanel)
+        case .files: return #selector(openPhoneFilesPanel)
+        case .screenshot: return #selector(takePhoneScreenshot)
+        case .audio: return #selector(toggleFloatingAudio)
+        case .screenOff: return #selector(toggleFloatingScreenOff)
+        case .volUp: return #selector(sendVolumeUp)
+        case .volDown: return #selector(sendVolumeDown)
+        case .sendFile: return #selector(sendFileToPhone)
+        case .clipboard: return #selector(sendClipboardToPhone)
+        case .answer: return #selector(acceptCall)
+        case .decline: return #selector(declineCall)
+        case .power: return #selector(sendPowerKey)
+        }
+    }
+
+    private func makeNavControlButton(for item: NavControlItem) -> NSButton {
+        let title = navCompactIcons ? "" : item.shortLabel
+        let btn = makeButton(title, symbol: item.symbol, tint: item.tint, action: selector(for: item))
+        btn.toolTip = item.fullLabel
+        if navDock.isVertical && !navCompactIcons {
+            btn.alignment = .left
+        }
+        if item == .audio { navAudioButton = btn }
+        if item == .screenOff { navScreenOffButton = btn }
+        return btn
+    }
+
     @objc private func openFloatingNavManual() {
         showFloatingNav()
     }
 
     private func showFloatingNav() {
+        loadNavPreferencesIfNeeded()
         if navPanel == nil {
             let panel = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 960, height: 46),
+                contentRect: NSRect(x: 0, y: 0, width: 860, height: 46),
                 styleMask: [.titled, .closable, .miniaturizable, .utilityWindow, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
@@ -1822,37 +2040,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             hud.blendingMode = .behindWindow
             hud.state = .active
 
-            let toggle = makeButton("", symbol: "minus", action: #selector(toggleFloatingNavSize))
-            toggle.toolTip = "Collapse Phone Controls"
-            let audioBtn = makeButton("Audio", symbol: "speaker.wave.2.fill", action: #selector(toggleFloatingAudio))
-            navAudioButton = audioBtn
-            let shotBtn = makeButton("", symbol: "camera.viewfinder", action: #selector(takePhoneScreenshot))
-            shotBtn.toolTip = "Take Phone Screenshot"
-            let powerBtn = makeButton("", symbol: "power", action: #selector(sendPowerKey))
-            powerBtn.toolTip = "Wake / Sleep Phone"
-            let actions: [NSButton] = [
-                makeButton("Back", symbol: "chevron.left", action: #selector(sendBackKey)),
-                makeButton("Home", symbol: "circle", action: #selector(sendHomeKey)),
-                makeButton("Recents", symbol: "square.on.square", action: #selector(sendRecentsKey)),
-                makeButton("Close", symbol: "xmark", action: #selector(swipeCloseAppGesture)),
-                makeButton("Notifs", symbol: "bell.fill", action: #selector(openNotifications)),
-                makeButton("Panel", symbol: "slider.horizontal.3", action: #selector(openQuickPanel)),
-                makeButton("Files", symbol: "folder.fill", action: #selector(openPhoneFilesPanel)),
-                shotBtn,
-                audioBtn,
-                makeButton("Answer", symbol: "phone.fill", tint: .systemGreen, action: #selector(acceptCall)),
-                makeButton("Decline", symbol: "phone.down.fill", tint: .systemRed, action: #selector(declineCall)),
-                powerBtn
-            ]
-            navToggleButton = toggle
-            navActionButtons = actions
-            navCollapsed = false
-
-            let stack = NSStackView(views: [toggle] + actions)
-            stack.orientation = .horizontal
-            stack.alignment = .centerY
-            stack.spacing = 6
-            stack.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+            let stack = NSStackView()
             stack.translatesAutoresizingMaskIntoConstraints = false
             hud.addSubview(stack)
             NSLayoutConstraint.activate([
@@ -1863,44 +2051,412 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             ])
             navStack = stack
             panel.contentView = hud
-            updateFloatingAudioButton()
-            let fit = stack.fittingSize
-            panel.setContentSize(NSSize(width: max(fit.width, 820), height: max(fit.height, 44)))
-
-            if let screen = NSScreen.main?.visibleFrame {
-                let x = screen.midX - panel.frame.width / 2
-                let y = screen.minY + 48
-                panel.setFrameOrigin(NSPoint(x: x, y: y))
-            }
             navPanel = panel
+            rebuildFloatingNav(reposition: true, animate: false)
+        } else {
+            updateFloatingAudioButton()
+            updateFloatingScreenOffButton()
         }
-        updateFloatingAudioButton()
         navPanel?.deminiaturize(nil)
         navPanel?.orderFront(nil)
     }
 
-    @objc private func toggleFloatingNavSize() {
-        guard let panel = navPanel else { return }
-        navCollapsed.toggle()
-        navActionButtons.forEach { $0.isHidden = navCollapsed }
-        let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-        if navCollapsed {
-            navToggleButton?.title = "Controls"
-            navToggleButton?.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Expand")?.withSymbolConfiguration(cfg)
-            navToggleButton?.imagePosition = .imageLeading
-        } else {
-            navToggleButton?.title = ""
-            navToggleButton?.image = NSImage(systemSymbolName: "minus", accessibilityDescription: "Collapse")?.withSymbolConfiguration(cfg)
-            navToggleButton?.imagePosition = .imageOnly
+    private func rebuildFloatingNav(reposition: Bool, animate: Bool) {
+        guard let panel = navPanel, let stack = navStack else { return }
+        for sub in stack.arrangedSubviews {
+            stack.removeArrangedSubview(sub)
+            sub.removeFromSuperview()
         }
-        navStack?.layoutSubtreeIfNeeded()
-        let targetWidth = navCollapsed ? 124 : max(navStack?.fittingSize.width ?? 960, 820)
-        var frame = panel.frame
-        frame.size.width = targetWidth
-        panel.setFrame(frame, display: true, animate: true)
+        navAudioButton = nil
+        navScreenOffButton = nil
+
+        let vertical = navDock.isVertical
+        stack.orientation = vertical ? .vertical : .horizontal
+        stack.alignment = vertical ? .width : .centerY
+        stack.spacing = vertical ? 5 : 6
+        stack.edgeInsets = vertical
+            ? NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+            : NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+
+        let toggle = makeButton(navCollapsed ? (vertical ? "" : "Controls") : "", symbol: navCollapsed ? "plus" : "minus", action: #selector(toggleFloatingNavSize))
+        toggle.toolTip = navCollapsed ? "Expand Phone Controls" : "Collapse Phone Controls"
+        navToggleButton = toggle
+
+        let actions = navEnabledItems.map { makeNavControlButton(for: $0) }
+        navActionButtons = actions
+
+        let customizeBtn = makeButton("", symbol: "gearshape.fill", action: #selector(openNavCustomizeMenu(_:)))
+        customizeBtn.toolTip = "Customize Controls Bar & Placement"
+        navCustomizeButton = customizeBtn
+
+        stack.addArrangedSubview(toggle)
+        for btn in actions {
+            btn.isHidden = navCollapsed
+            stack.addArrangedSubview(btn)
+        }
+        customizeBtn.isHidden = navCollapsed
+        stack.addArrangedSubview(customizeBtn)
+
+        updateFloatingAudioButton()
+        updateFloatingScreenOffButton()
+
+        stack.layoutSubtreeIfNeeded()
+        let fit = stack.fittingSize
+        let contentSize: NSSize
+        if navCollapsed {
+            contentSize = vertical
+                ? NSSize(width: max(fit.width, 46), height: max(fit.height, 42))
+                : NSSize(width: max(fit.width, 118), height: max(fit.height, 42))
+        } else {
+            let maxW = (NSScreen.main?.visibleFrame.width ?? 1440) - 32
+            let maxH = (NSScreen.main?.visibleFrame.height ?? 900) - 48
+            contentSize = NSSize(
+                width: min(max(fit.width, vertical ? (navCompactIcons ? 50 : 126) : 140), maxW),
+                height: min(max(fit.height, 42), maxH)
+            )
+        }
+        let frameRect = panel.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize))
+
+        if reposition {
+            dockFloatingNav(to: navDock, targetSize: frameRect.size, animate: animate)
+        } else {
+            var next = panel.frame
+            let oldRight = next.maxX
+            let oldTop = next.maxY
+            next.size = frameRect.size
+            if navDock == .right {
+                next.origin.x = oldRight - next.size.width
+            } else if navDock == .top {
+                next.origin.y = oldTop - next.size.height
+            }
+            if let visible = NSScreen.main?.visibleFrame {
+                next.origin.x = min(max(next.origin.x, visible.minX + 8), visible.maxX - next.size.width - 8)
+                next.origin.y = min(max(next.origin.y, visible.minY + 8), visible.maxY - next.size.height - 8)
+            }
+            panel.setFrame(next, display: true, animate: animate)
+        }
+    }
+
+    private func dockFloatingNav(to dock: NavBarDock, targetSize: NSSize? = nil, animate: Bool = true) {
+        guard let panel = navPanel else { return }
+        let size = targetSize ?? panel.frame.size
+        guard let screen = NSScreen.main?.visibleFrame else {
+            var frame = panel.frame
+            frame.size = size
+            panel.setFrame(frame, display: true, animate: animate)
+            return
+        }
+        let origin: NSPoint
+        switch dock {
+        case .bottom:
+            origin = NSPoint(x: screen.midX - size.width / 2, y: screen.minY + 48)
+        case .top:
+            origin = NSPoint(x: screen.midX - size.width / 2, y: screen.maxY - size.height - 16)
+        case .left:
+            origin = NSPoint(x: screen.minX + 16, y: screen.midY - size.height / 2)
+        case .right:
+            origin = NSPoint(x: screen.maxX - size.width - 16, y: screen.midY - size.height / 2)
+        }
+        panel.setFrame(NSRect(origin: origin, size: size), display: true, animate: animate)
+    }
+
+    @objc private func toggleFloatingNavSize() {
+        navCollapsed.toggle()
+        rebuildFloatingNav(reposition: false, animate: true)
+    }
+
+    @objc private func openNavCustomizeMenu(_ sender: NSButton) {
+        let menu = NSMenu(title: "Phone Controls")
+
+        let dockHeader = NSMenuItem(title: "Dock Placement", action: nil, keyEquivalent: "")
+        dockHeader.isEnabled = false
+        menu.addItem(dockHeader)
+
+        for dock in NavBarDock.allCases {
+            let item = NSMenuItem(title: dock.menuTitle, action: #selector(selectNavDockFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = dock.rawValue
+            item.state = (navDock == dock) ? .on : .off
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+        let compactItem = NSMenuItem(title: "Compact (Icons Only)", action: #selector(toggleNavCompactFromMenu), keyEquivalent: "")
+        compactItem.target = self
+        compactItem.state = navCompactIcons ? .on : .off
+        menu.addItem(compactItem)
+
+        menu.addItem(.separator())
+        let controlsSubmenuItem = NSMenuItem(title: "Show / Hide Controls", action: nil, keyEquivalent: "")
+        let controlsSubmenu = NSMenu(title: "Show / Hide Controls")
+        for control in NavControlItem.allCases {
+            let item = NSMenuItem(title: control.fullLabel, action: #selector(toggleNavItemFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = control.rawValue
+            item.state = navEnabledItems.contains(control) ? .on : .off
+            controlsSubmenu.addItem(item)
+        }
+        controlsSubmenuItem.submenu = controlsSubmenu
+        menu.addItem(controlsSubmenuItem)
+
+        let customItem = NSMenuItem(title: "Customize & Reorder…", action: #selector(showNavCustomizePanel), keyEquivalent: "")
+        customItem.target = self
+        menu.addItem(customItem)
+
+        menu.addItem(.separator())
+        let resetItem = NSMenuItem(title: "Reset to Defaults", action: #selector(resetNavDefaults), keyEquivalent: "")
+        resetItem.target = self
+        menu.addItem(resetItem)
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    @objc private func selectNavDockFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let dock = NavBarDock(rawValue: raw) else { return }
+        setNavDock(dock)
+    }
+
+    private func setNavDock(_ dock: NavBarDock) {
+        navDock = dock
+        navCollapsed = false
+        saveNavPreferences()
+        rebuildFloatingNav(reposition: true, animate: true)
+        refreshNavCustomizePanel()
+    }
+
+    @objc private func toggleNavCompactFromMenu() {
+        navCompactIcons.toggle()
+        saveNavPreferences()
+        rebuildFloatingNav(reposition: false, animate: true)
+        refreshNavCustomizePanel()
+    }
+
+    @objc private func toggleNavItemFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let item = NavControlItem(rawValue: raw) else { return }
+        toggleNavControlItem(item)
+    }
+
+    private func toggleNavControlItem(_ item: NavControlItem) {
+        if let idx = navEnabledItems.firstIndex(of: item) {
+            if navEnabledItems.count > 1 {
+                navEnabledItems.remove(at: idx)
+            }
+        } else {
+            navEnabledItems.append(item)
+        }
+        saveNavPreferences()
+        rebuildFloatingNav(reposition: false, animate: true)
+        refreshNavCustomizePanel()
+    }
+
+    @objc private func resetNavDefaults() {
+        navDock = .bottom
+        navCompactIcons = false
+        navCollapsed = false
+        navEnabledItems = NavControlItem.defaultItems
+        saveNavPreferences()
+        rebuildFloatingNav(reposition: true, animate: true)
+        refreshNavCustomizePanel()
+    }
+
+    @objc private func showNavCustomizePanel() {
+        loadNavPreferencesIfNeeded()
+        if navCustomizePanel == nil {
+            let panel = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 370, height: 530),
+                styleMask: [.titled, .closable, .utilityWindow],
+                backing: .buffered,
+                defer: false
+            )
+            panel.title = "Customize Phone Controls"
+            panel.isFloatingPanel = true
+            panel.level = .floating
+            panel.isReleasedWhenClosed = false
+
+            let root = NSVisualEffectView()
+            root.material = .windowBackground
+            root.blendingMode = .behindWindow
+            root.state = .active
+
+            let dockLabel = NSTextField(labelWithString: "Placement")
+            dockLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+
+            let dockSeg = NSSegmentedControl(
+                labels: NavBarDock.allCases.map(\.shortTitle),
+                trackingMode: .selectOne,
+                target: self,
+                action: #selector(customizeDockSegmentedChanged(_:))
+            )
+            dockSeg.segmentStyle = .rounded
+            navCustomizeDockSeg = dockSeg
+
+            let compactCheck = NSButton(checkboxWithTitle: "Compact (Icons Only)", target: self, action: #selector(customizeCompactChanged(_:)))
+            navCustomizeCompactCheck = compactCheck
+
+            let hint = NSTextField(wrappingLabelWithString: "Check items to show on the Controls Bar and use ↑ / ↓ to reorder. You can also drag the bar anywhere on screen.")
+            hint.font = .systemFont(ofSize: 11)
+            hint.textColor = .secondaryLabelColor
+
+            let scroll = NSScrollView()
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .bezelBorder
+            scroll.drawsBackground = false
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+
+            let clipContent = FlippedView(frame: NSRect(x: 0, y: 0, width: 330, height: 340))
+            clipContent.translatesAutoresizingMaskIntoConstraints = false
+
+            let listStack = NSStackView()
+            listStack.orientation = .vertical
+            listStack.alignment = .width
+            listStack.spacing = 6
+            listStack.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+            listStack.translatesAutoresizingMaskIntoConstraints = false
+            clipContent.addSubview(listStack)
+            NSLayoutConstraint.activate([
+                listStack.leadingAnchor.constraint(equalTo: clipContent.leadingAnchor),
+                listStack.trailingAnchor.constraint(equalTo: clipContent.trailingAnchor),
+                listStack.topAnchor.constraint(equalTo: clipContent.topAnchor),
+                listStack.bottomAnchor.constraint(equalTo: clipContent.bottomAnchor)
+            ])
+            scroll.documentView = clipContent
+            if let clipView = scroll.contentView as NSClipView? {
+                NSLayoutConstraint.activate([
+                    clipContent.widthAnchor.constraint(equalTo: clipView.widthAnchor)
+                ])
+            }
+            navCustomizeListStack = listStack
+
+            let resetBtn = makeButton("Reset Defaults", action: #selector(resetNavDefaults))
+            let doneBtn = makeButton("Done", accent: true, action: #selector(closeNavCustomizePanel))
+            doneBtn.keyEquivalent = "\r"
+            let footerRow = row([resetBtn, makeSpacer(), doneBtn])
+
+            let topStack = NSStackView(views: [dockLabel, dockSeg, compactCheck, hint])
+            topStack.orientation = .vertical
+            topStack.alignment = .leading
+            topStack.spacing = 8
+            topStack.translatesAutoresizingMaskIntoConstraints = false
+            footerRow.translatesAutoresizingMaskIntoConstraints = false
+
+            root.addSubview(topStack)
+            root.addSubview(scroll)
+            root.addSubview(footerRow)
+            NSLayoutConstraint.activate([
+                topStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+                topStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+                topStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+
+                scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+                scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+                scroll.topAnchor.constraint(equalTo: topStack.bottomAnchor, constant: 10),
+                scroll.bottomAnchor.constraint(equalTo: footerRow.topAnchor, constant: -12),
+
+                footerRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+                footerRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+                footerRow.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14)
+            ])
+
+            panel.contentView = root
+            panel.center()
+            navCustomizePanel = panel
+        }
+        refreshNavCustomizePanel()
+        navCustomizePanel?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func refreshNavCustomizePanel() {
+        guard let listStack = navCustomizeListStack else { return }
+        if let idx = NavBarDock.allCases.firstIndex(of: navDock) {
+            navCustomizeDockSeg?.selectedSegment = idx
+        }
+        navCustomizeCompactCheck?.state = navCompactIcons ? .on : .off
+
+        for sub in listStack.arrangedSubviews {
+            listStack.removeArrangedSubview(sub)
+            sub.removeFromSuperview()
+        }
+
+        let disabled = NavControlItem.allCases.filter { !navEnabledItems.contains($0) }
+        let orderedAll = navEnabledItems + disabled
+
+        for item in orderedAll {
+            let enabledIdx = navEnabledItems.firstIndex(of: item)
+            let isEnabled = (enabledIdx != nil)
+
+            let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(customizeItemCheckboxChanged(_:)))
+            check.state = isEnabled ? .on : .off
+            check.identifier = NSUserInterfaceItemIdentifier(item.rawValue)
+
+            let iconView = makeSymbolView(item.symbol, size: 12, weight: .medium, color: item.tint ?? .secondaryLabelColor)
+            let nameLabel = NSTextField(labelWithString: item.fullLabel)
+            nameLabel.font = .systemFont(ofSize: 12.5, weight: isEnabled ? .medium : .regular)
+            nameLabel.textColor = isEnabled ? .labelColor : .secondaryLabelColor
+
+            let upBtn = makeButton("", symbol: "chevron.up", action: #selector(customizeMoveItemUp(_:)))
+            upBtn.controlSize = .small
+            upBtn.identifier = NSUserInterfaceItemIdentifier(item.rawValue)
+            upBtn.isEnabled = isEnabled && (enabledIdx ?? 0) > 0
+
+            let downBtn = makeButton("", symbol: "chevron.down", action: #selector(customizeMoveItemDown(_:)))
+            downBtn.controlSize = .small
+            downBtn.identifier = NSUserInterfaceItemIdentifier(item.rawValue)
+            downBtn.isEnabled = isEnabled && (enabledIdx ?? navEnabledItems.count) < (navEnabledItems.count - 1)
+
+            let itemRow = NSStackView(views: [check, iconView, nameLabel, makeSpacer(), upBtn, downBtn])
+            itemRow.orientation = .horizontal
+            itemRow.alignment = .centerY
+            itemRow.spacing = 6
+            listStack.addArrangedSubview(itemRow)
+        }
+    }
+
+    @objc private func customizeDockSegmentedChanged(_ sender: NSSegmentedControl) {
+        let idx = sender.selectedSegment
+        guard idx >= 0, idx < NavBarDock.allCases.count else { return }
+        setNavDock(NavBarDock.allCases[idx])
+    }
+
+    @objc private func customizeCompactChanged(_ sender: NSButton) {
+        navCompactIcons = (sender.state == .on)
+        saveNavPreferences()
+        rebuildFloatingNav(reposition: false, animate: true)
+    }
+
+    @objc private func customizeItemCheckboxChanged(_ sender: NSButton) {
+        guard let raw = sender.identifier?.rawValue, let item = NavControlItem(rawValue: raw) else { return }
+        toggleNavControlItem(item)
+    }
+
+    @objc private func customizeMoveItemUp(_ sender: NSButton) {
+        guard let raw = sender.identifier?.rawValue,
+              let item = NavControlItem(rawValue: raw),
+              let idx = navEnabledItems.firstIndex(of: item),
+              idx > 0 else { return }
+        navEnabledItems.swapAt(idx, idx - 1)
+        saveNavPreferences()
+        rebuildFloatingNav(reposition: false, animate: true)
+        refreshNavCustomizePanel()
+    }
+
+    @objc private func customizeMoveItemDown(_ sender: NSButton) {
+        guard let raw = sender.identifier?.rawValue,
+              let item = NavControlItem(rawValue: raw),
+              let idx = navEnabledItems.firstIndex(of: item),
+              idx + 1 < navEnabledItems.count else { return }
+        navEnabledItems.swapAt(idx, idx + 1)
+        saveNavPreferences()
+        rebuildFloatingNav(reposition: false, animate: true)
+        refreshNavCustomizePanel()
+    }
+
+    @objc private func closeNavCustomizePanel() {
+        navCustomizePanel?.orderOut(nil)
     }
 
     private func hideFloatingNav() {
+        navCustomizePanel?.orderOut(nil)
         navPanel?.orderOut(nil)
     }
 

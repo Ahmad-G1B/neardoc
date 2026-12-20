@@ -8,7 +8,7 @@ No cloud accounts, no relay servers, no tracking. Everything stays on your USB c
 
 - **Low-Latency Screen Mirroring & Control (USB & Wi-Fi):** Open apps, click, drag, swipe, scroll, and type on your Android phone, tablet, or Chromebook directly from your Mac trackpad and keyboard.
 - **Crisp USB & Wi-Fi Audio Forwarding:** Streams phone audio cleanly to your Mac—tuned with AAC 128K + 350 ms jitter buffering over Wi-Fi and Opus over USB, with automatic `--no-audio` fallback on Android 10 and older so mirroring never fails.
-- **Native macOS & Android Interfaces:** Translucent macOS Sequoia vibrancy with a 3-card Bento layout, live telemetry pills, and a `.hudWindow` floating **Phone Controls** bar (`◀ Back`, `● Home`, `▢ Recents`, `✕ Close App`, `🔔 Notifications`, `⚙ Quick Panel`, `📂 Files`, `📞 Answer`, `📵 Decline`, `⏻ Power`), paired with a clean adaptive Light/Dark One UI AMOLED companion app on Android.
+- **Native macOS & Android Interfaces:** Translucent macOS Sequoia vibrancy with a 3-card Bento layout, live telemetry pills, and a customizable, dockable `.hudWindow` floating **Phone Controls** bar (dock on the **Left**, **Right**, **Top**, or **Bottom**—horizontal or vertical, full labels or compact icons-only—and add, hide, or reorder 17 actions via `⚙`), paired with a clean adaptive Light/Dark One UI AMOLED companion app on Android.
 - **Button & Swipe Gesture Navigation:** Supports both 3-button and Android swipe gesture navigation.
 - **Two-Way Drag & Drop File Transfer:**
   - **Mac → Phone:** Drag files onto the mirrored phone window or click **Send file to phone…** (transfers at full USB 3.2 speed when plugged in, or over encrypted local Wi-Fi).
