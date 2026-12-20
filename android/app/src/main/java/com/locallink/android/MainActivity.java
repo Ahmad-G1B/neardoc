@@ -248,7 +248,7 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private View createView() {
-        int bgDark = Color.parseColor("#0B1120");
+        int bgDark = Color.parseColor("#0E0E10");
         getWindow().setStatusBarColor(bgDark);
         getWindow().setNavigationBarColor(bgDark);
 
@@ -269,7 +269,7 @@ public final class MainActivity extends AppCompatActivity {
 
         ImageView icon = new ImageView(this);
         icon.setImageResource(R.drawable.ic_neardoc);
-        icon.setBackground(roundedRect(Color.parseColor("#172554"), Color.parseColor("#2563EB"), 14));
+        icon.setBackground(roundedRect(Color.parseColor("#1C1C22"), Color.parseColor("#2E2E36"), 14));
         icon.setPadding(dp(9), dp(9), dp(9), dp(9));
         LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(46), dp(46));
         iconLp.rightMargin = dp(12);
@@ -277,22 +277,22 @@ public final class MainActivity extends AppCompatActivity {
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
-        TextView title = text("NearDoc", 25, Color.WHITE);
+        TextView title = text("NearDoc", 25, Color.parseColor("#FAFAFA"));
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        TextView subtitle = text("Private Mac ↔ Android companion", 13, Color.parseColor("#94A3B8"));
+        TextView subtitle = text("Private Mac ↔ Android companion", 13, Color.parseColor("#9CA3AF"));
         titleCol.addView(title);
         titleCol.addView(subtitle);
         header.addView(titleCol);
         root.addView(header, fullWidthParams(0));
 
         // Live Pairing Status Pill Card
-        pairedBanner = text("Not paired with a Mac yet", 13.5f, Color.parseColor("#E2E8F0"));
+        pairedBanner = text("Not paired with a Mac yet", 13.5f, Color.parseColor("#E4E4E7"));
         pairedBanner.setPadding(dp(16), dp(13), dp(16), dp(13));
         pairedBanner.setLineSpacing(dp(2), 1.0f);
         root.addView(pairedBanner, fullWidthParams(16));
 
         // Primary CTA
-        Button scan = styledButton("Scan NearDoc QR on Mac", Color.parseColor("#2563EB"), Color.parseColor("#3B82F6"), Color.WHITE, v -> {
+        Button scan = styledButton("Scan NearDoc QR on Mac", Color.parseColor("#0A84FF"), Color.parseColor("#0A84FF"), Color.WHITE, v -> {
             ScanOptions options = new ScanOptions();
             options.setDesiredBarcodeFormats(ScanOptions.QR_CODE);
             options.setPrompt("Scan the QR shown in NearDoc on your Mac");
@@ -304,14 +304,14 @@ public final class MainActivity extends AppCompatActivity {
         root.addView(scan, fullWidthParams(12));
 
         // Recessed Status Strip
-        status = text("Ready. Pair with QR to enable Wi-Fi file transfer and clipboard sync.", 13, Color.parseColor("#CBD5E1"));
+        status = text("Ready. Pair with QR to enable Wi-Fi file transfer and clipboard sync.", 13, Color.parseColor("#D4D4D8"));
         status.setPadding(dp(14), dp(11), dp(14), dp(11));
-        status.setBackground(roundedRect(Color.parseColor("#111A2E"), Color.parseColor("#1E293B"), 12));
+        status.setBackground(roundedRect(Color.parseColor("#151518"), Color.parseColor("#26262C"), 12));
         root.addView(status, fullWidthParams(10));
 
         // Card 1: Wi-Fi File Transfer
-        LinearLayout transferCard = makeCard("Wi-Fi File Transfer", Color.parseColor("#2DD4BF"));
-        sendFilesButton = styledButton("Send File(s) to Mac", Color.parseColor("#0F766E"), Color.parseColor("#14B8A6"), Color.WHITE,
+        LinearLayout transferCard = makeCard("Wi-Fi File Transfer", Color.parseColor("#A1A1AA"));
+        sendFilesButton = styledButton("Send File(s) to Mac", Color.parseColor("#2C2C34"), Color.parseColor("#3E3E48"), Color.WHITE,
             v -> filePicker.launch(new String[]{"*/*"}));
         sendFilesButton.setTypeface(Typeface.DEFAULT_BOLD);
         transferCard.addView(sendFilesButton, fullWidthParams(4));
@@ -369,7 +369,7 @@ public final class MainActivity extends AppCompatActivity {
         root.addView(transferCard, fullWidthParams(14));
 
         // Card 2: Clipboard Sync
-        LinearLayout clipCard = makeCard("Clipboard Sync", Color.parseColor("#38BDF8"));
+        LinearLayout clipCard = makeCard("Clipboard Sync", Color.parseColor("#A1A1AA"));
         sendClipButton = secondaryButton("Send to Mac", v -> {
             PairingClient.PairedMac mac = PairingClient.loadPaired(this);
             if (mac == null) { showStatus("Pair with your Mac first."); return; }
@@ -411,7 +411,7 @@ public final class MainActivity extends AppCompatActivity {
         root.addView(clipCard, fullWidthParams(12));
 
         // Card 3: Connection & Device Tools
-        LinearLayout toolsCard = makeCard("Connection & Device Tools", Color.parseColor("#818CF8"));
+        LinearLayout toolsCard = makeCard("Connection & Device Tools", Color.parseColor("#A1A1AA"));
         checkConnectionButton = secondaryButton("Check Connection", v -> {
             PairingClient.PairedMac mac = PairingClient.loadPaired(this);
             if (mac == null) { showStatus("Pair with your Mac first."); return; }
@@ -475,12 +475,12 @@ public final class MainActivity extends AppCompatActivity {
 
         if (paired) {
             pairedBanner.setText("●  Paired with " + mac.macName + "\n" + mac.host + ":" + mac.port + "  ·  Auto-receiving while open");
-            pairedBanner.setTextColor(Color.parseColor("#A7F3D0"));
-            pairedBanner.setBackground(roundedRect(Color.parseColor("#0D2D24"), Color.parseColor("#1B6B50"), 14));
+            pairedBanner.setTextColor(Color.parseColor("#6EE7B7"));
+            pairedBanner.setBackground(roundedRect(Color.parseColor("#12261E"), Color.parseColor("#1F4736"), 14));
         } else {
             pairedBanner.setText("●  Not paired over Wi-Fi\nKeep both devices on the same Wi-Fi, click Pair with QR on your Mac, and scan here.");
-            pairedBanner.setTextColor(Color.parseColor("#CBD5E1"));
-            pairedBanner.setBackground(roundedRect(Color.parseColor("#141E33"), Color.parseColor("#24324D"), 14));
+            pairedBanner.setTextColor(Color.parseColor("#D4D4D8"));
+            pairedBanner.setBackground(roundedRect(Color.parseColor("#1A1A1E"), Color.parseColor("#2A2A30"), 14));
         }
     }
 
@@ -526,9 +526,9 @@ public final class MainActivity extends AppCompatActivity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(15), dp(14), dp(15), dp(15));
-        card.setBackground(roundedRect(Color.parseColor("#131C2E"), Color.parseColor("#22304A"), 16));
+        card.setBackground(roundedRect(Color.parseColor("#1A1A1E"), Color.parseColor("#2A2A30"), 16));
 
-        TextView header = text(titleText, 13.5f, accentColor);
+        TextView header = text(titleText, 12.5f, accentColor);
         header.setTypeface(Typeface.DEFAULT_BOLD);
         header.setPadding(dp(2), 0, 0, dp(8));
         card.addView(header);
@@ -548,11 +548,11 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private Button secondaryButton(String label, View.OnClickListener listener) {
-        return styledButton(label, Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#F1F5F9"), listener);
+        return styledButton(label, Color.parseColor("#25252B"), Color.parseColor("#35353D"), Color.parseColor("#F4F4F5"), listener);
     }
 
     private Button dangerButton(String label, View.OnClickListener listener) {
-        return styledButton(label, Color.parseColor("#2C1720"), Color.parseColor("#7F1D1D"), Color.parseColor("#FCA5A5"), listener);
+        return styledButton(label, Color.parseColor("#25252B"), Color.parseColor("#3F2929"), Color.parseColor("#FF6961"), listener);
     }
 
     private Button styledButton(String label, int fillColor, int borderColor, int textColor, View.OnClickListener listener) {
