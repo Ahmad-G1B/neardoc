@@ -18,12 +18,14 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     private var stopTransferButton: NSButton!
     private var sendClipboardButton: NSButton!
     private var unpairButton: NSButton!
+    private var audioForwardCheckbox: NSButton!
     private var screenOffCheckbox: NSButton!
     private var lastMirrorMode: String?
     private var lastMirrorSerial: String?
     private var navPanel: NSPanel?
     private var navActionButtons: [NSButton] = []
     private var navToggleButton: NSButton?
+    private var navAudioButton: NSButton?
     private var navCollapsed = false
     private var phoneFilesPanel: PhoneFilesPanel?
     private var logPanel: NSPanel?
@@ -239,8 +241,15 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         let logsBtn = makeButton("Show log", action: #selector(showLog))
         let mirrorRow2 = row([recordBtn, cameraBtn, floatBtn, logsBtn])
 
-        screenOffCheckbox = NSButton(checkboxWithTitle: "Keep phone screen off while mirroring (convenience & battery)", target: self, action: #selector(screenOffCheckboxChanged))
+        audioForwardCheckbox = NSButton(checkboxWithTitle: "Play phone audio on Mac", target: self, action: #selector(audioForwardCheckboxChanged))
+        let forwardAudioDefault = (UserDefaults.standard.object(forKey: "neardoc.forwardAudio") as? Bool) ?? true
+        audioForwardCheckbox.state = forwardAudioDefault ? .on : .off
+
+        screenOffCheckbox = NSButton(checkboxWithTitle: "Keep phone screen off while mirroring", target: self, action: #selector(screenOffCheckboxChanged))
         screenOffCheckbox.state = UserDefaults.standard.bool(forKey: "neardoc.keepScreenOff") ? .on : .off
+
+        let optionsRow = row([audioForwardCheckbox, screenOffCheckbox])
+        optionsRow.spacing = 16
 
         let navHeader = sectionHeader("PHONE NAVIGATION — BUTTONS & SWIPE GESTURES")
         let backBtn = makeButton("◀ Back", action: #selector(sendBackKey))
@@ -283,12 +292,12 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         unpairButton = makeButton("Unpair", action: #selector(unpairPhone))
         let pairRow = row([sendClipboardButton, pairQR, unpairButton])
 
-        [mirrorHeader, mirrorRow1, mirrorRow2, screenOffCheckbox,
+        [mirrorHeader, mirrorRow1, mirrorRow2, optionsRow,
          navHeader, navButtonRow, navGestureRow, shadeRow, navHint,
          transferHeader, transferRow, transferCtrlRow, pairRow].forEach {
             controlsStack.addArrangedSubview($0)
         }
-        controlsStack.setCustomSpacing(16, after: screenOffCheckbox)
+        controlsStack.setCustomSpacing(16, after: optionsRow)
         controlsStack.setCustomSpacing(18, after: navHint)
 
         status = NSTextField(wrappingLabelWithString: "Ready. Start USB or Wi-Fi mirroring, or send files directly to your Android phone.")
@@ -691,6 +700,23 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         phoneFilesPanel?.show()
     }
 
+    @objc private func audioForwardCheckboxChanged() {
+        let forwardAudio = (audioForwardCheckbox.state == .on)
+        UserDefaults.standard.set(forwardAudio, forKey: "neardoc.forwardAudio")
+        navAudioButton?.title = forwardAudio ? "🔊 Audio" : "🔇 Muted"
+        if process?.isRunning == true, let mode = lastMirrorMode {
+            status.stringValue = forwardAudio ? "Routing phone audio to Mac speakers…" : "Switching audio back to phone…"
+            if mode == "wifi" { connectWiFi() } else { connectUSB() }
+        } else {
+            status.stringValue = forwardAudio ? "Phone audio will play on Mac speakers when mirroring." : "Phone audio forwarding disabled."
+        }
+    }
+
+    @objc private func toggleFloatingAudio() {
+        audioForwardCheckbox.state = (audioForwardCheckbox.state == .on) ? .off : .on
+        audioForwardCheckboxChanged()
+    }
+
     @objc private func screenOffCheckboxChanged() {
         let keepOff = (screenOffCheckbox.state == .on)
         UserDefaults.standard.set(keepOff, forKey: "neardoc.keepScreenOff")
@@ -698,6 +724,13 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             status.stringValue = keepOff ? "Applying screen-off mode…" : "Turning phone screen back on…"
             if mode == "wifi" { connectWiFi() } else { connectUSB() }
         }
+    }
+
+    private func mirrorAudioFlags() -> [String] {
+        if audioForwardCheckbox?.state == .on {
+            return ["--audio-source=output", "--audio-codec=opus", "--audio-bit-rate=128K", "--audio-buffer=50"]
+        }
+        return ["--no-audio"]
     }
 
     private func mirrorConvenienceFlags() -> [String] {
@@ -719,7 +752,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         let panel = NSSavePanel(); panel.nameFieldStringValue = "NearDoc-Recording.mp4"; panel.allowedContentTypes = [.mpeg4Movie]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         launchScrcpy(
-            ["-s", serial, "--max-size=1024", "--video-bit-rate=6M", "--max-fps=60", "--video-codec=h264", "--no-audio", "--mouse=sdk", "--keyboard=sdk", "--record", url.path],
+            ["-s", serial, "--max-size=1024", "--video-bit-rate=6M", "--max-fps=60", "--video-codec=h264", "--mouse=sdk", "--keyboard=sdk", "--record", url.path] + mirrorAudioFlags(),
             statusText: "Recording your phone screen to \(url.lastPathComponent)…",
             endLabel: "Recording ended"
         )
@@ -1062,7 +1095,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                 DispatchQueue.main.async {
                     self.lastMirrorMode = "wifi"
                     self.launchScrcpy(
-                        ["-s", endpoint, "--max-size=1024", "--video-bit-rate=4M", "--max-fps=60", "--video-codec=h264", "--no-audio", "--mouse=sdk", "--keyboard=sdk"] + self.mirrorConvenienceFlags(),
+                        ["-s", endpoint, "--max-size=1024", "--video-bit-rate=4M", "--max-fps=60", "--video-codec=h264", "--mouse=sdk", "--keyboard=sdk"] + self.mirrorAudioFlags() + self.mirrorConvenienceFlags(),
                         statusText: "Wi-Fi mirror opened at \(endpoint). Drag Mac files onto the mirror window, or open Phone Files to drag out.",
                         endLabel: "Wi-Fi mirroring ended"
                     )
@@ -1118,7 +1151,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             }
             lastMirrorMode = "usb"
             launchScrcpy(
-                ["--select-usb", "--max-size=1280", "--video-bit-rate=8M", "--max-fps=60", "--video-codec=h264", "--no-audio", "--mouse=sdk", "--keyboard=sdk"] + mirrorConvenienceFlags(),
+                ["--select-usb", "--max-size=1280", "--video-bit-rate=8M", "--max-fps=60", "--video-codec=h264", "--mouse=sdk", "--keyboard=sdk"] + mirrorAudioFlags() + mirrorConvenienceFlags(),
                 statusText: "USB mirror opened. Drag Mac files onto the mirror window, or open Phone Files to drag out.",
                 endLabel: "Mirroring ended"
             )
@@ -1136,7 +1169,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     private func showFloatingNav() {
         if navPanel == nil {
             let panel = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 900, height: 48),
+                contentRect: NSRect(x: 0, y: 0, width: 980, height: 48),
                 styleMask: [.titled, .closable, .miniaturizable, .utilityWindow, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
@@ -1149,6 +1182,8 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
             let toggle = makeButton("−", action: #selector(toggleFloatingNavSize))
+            let audioBtn = makeButton(audioForwardCheckbox?.state == .on ? "🔊 Audio" : "🔇 Muted", action: #selector(toggleFloatingAudio))
+            navAudioButton = audioBtn
             let actions: [NSButton] = [
                 makeButton("◀ Back", action: #selector(sendBackKey)),
                 makeButton("● Home", action: #selector(sendHomeKey)),
@@ -1157,6 +1192,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                 makeButton("🔔 Notifs", action: #selector(openNotifications)),
                 makeButton("⚙ Panel", action: #selector(openQuickPanel)),
                 makeButton("📂 Files", action: #selector(openPhoneFilesPanel)),
+                audioBtn,
                 makeButton("📞 Answer", action: #selector(acceptCall)),
                 makeButton("📵 Decline", action: #selector(declineCall)),
                 makeButton("⏻", action: #selector(sendPowerKey))
@@ -1172,12 +1208,13 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             panel.contentView = stack
 
             if let screen = NSScreen.main?.visibleFrame {
-                let x = screen.midX - 450
+                let x = screen.midX - 490
                 let y = screen.minY + 48
                 panel.setFrameOrigin(NSPoint(x: x, y: y))
             }
             navPanel = panel
         }
+        navAudioButton?.title = (audioForwardCheckbox?.state == .on) ? "🔊 Audio" : "🔇 Muted"
         navPanel?.deminiaturize(nil)
         navPanel?.orderFront(nil)
     }
@@ -1188,7 +1225,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         navActionButtons.forEach { $0.isHidden = navCollapsed }
         navToggleButton?.title = navCollapsed ? "+ Controls" : "−"
         var frame = panel.frame
-        frame.size.width = navCollapsed ? 128 : 900
+        frame.size.width = navCollapsed ? 128 : 980
         panel.setFrame(frame, display: true, animate: true)
     }
 
