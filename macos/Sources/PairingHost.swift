@@ -47,6 +47,7 @@ final class PairingHost {
     var onPairingCode: ((String?) -> Void)?
     var onPairedStateChanged: ((Bool, String) -> Void)?
     var onFileReceived: ((URL) -> Void)?
+    var onClipboardReceived: ((String) -> Void)?
     var onNotificationReceived: ((String, String, String, String, Bool) -> Void)?
     var onTransferStateChanged: ((Bool, Bool) -> Void)?
 
@@ -486,6 +487,7 @@ final class PairingHost {
             DispatchQueue.main.async {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
+                self.onClipboardReceived?(text)
             }
             reader.sendAndClose("OK\n")
             let preview = text.count > 48 ? String(text.prefix(48)) + "…" : text

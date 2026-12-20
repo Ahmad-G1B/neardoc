@@ -33,9 +33,22 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.0</string>
+	<string>1.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>1.0.0</string>
+	<string>1.1.0</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Any File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.item</string>
+			</array>
+		</dict>
+	</array>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.3</string>
 	<key>NSAppTransportSecurity</key>
@@ -66,7 +79,16 @@ swiftc \
   "$ROOT/macos/Sources/main.swift" \
   -o "$APP/Contents/MacOS/NearDoc"
 
-codesign --force --deep --sign - "$APP"
+SIGN_ID="${NEARDOC_CODESIGN_ID:-}"
+if [ -z "$SIGN_ID" ]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -q "NearDoc Local Dev"; then
+    SIGN_ID="NearDoc Local Dev"
+  else
+    SIGN_ID="-"
+  fi
+fi
+echo "Signing NearDoc.app with identity: $SIGN_ID"
+codesign --force --deep --sign "$SIGN_ID" "$APP"
 
 rm -f "$ZIP"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"

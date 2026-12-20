@@ -26,6 +26,8 @@ import androidx.appcompat.app.AppCompatActivity;
 import com.journeyapps.barcodescanner.ScanContract;
 import com.journeyapps.barcodescanner.ScanOptions;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -136,6 +138,53 @@ public final class MainActivity extends AppCompatActivity {
         setContentView(createView());
         refreshPairedState();
         LocalLog.add(this, "NearDoc opened");
+        handleShareIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleShareIntent(intent);
+    }
+
+    private void handleShareIntent(Intent intent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        if (!Intent.ACTION_SEND.equals(action) && !Intent.ACTION_SEND_MULTIPLE.equals(action)) return;
+
+        PairingClient.PairedMac mac = PairingClient.loadPaired(this);
+        if (mac == null) {
+            showStatus("Pair with your Mac first to send shared items.");
+            return;
+        }
+
+        if (Intent.ACTION_SEND.equals(action)) {
+            Uri stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (stream != null) {
+                LocalLog.add(this, "Share Sheet: sending 1 file to " + mac.macName);
+                sendSelectedFiles(mac, Collections.singletonList(stream));
+                intent.setAction(null);
+                return;
+            }
+            String sharedText = intent.getStringExtra(Intent.EXTRA_TEXT);
+            if (sharedText != null && !sharedText.trim().isEmpty()) {
+                String payload = sharedText.length() > 500_000 ? sharedText.substring(0, 500_000) : sharedText;
+                showStatus("Sending shared text/link to " + mac.macName + "…");
+                PairingClient.pushClipboard(mac, payload, (ok, msg) -> runOnUiThread(() -> {
+                    showStatus(msg);
+                    LocalLog.add(this, msg);
+                }));
+                intent.setAction(null);
+            }
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            ArrayList<Uri> streams = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            if (streams != null && !streams.isEmpty()) {
+                LocalLog.add(this, "Share Sheet: sending " + streams.size() + " file(s) to " + mac.macName);
+                sendSelectedFiles(mac, streams);
+                intent.setAction(null);
+            }
+        }
     }
 
     @Override

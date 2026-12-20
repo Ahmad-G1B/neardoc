@@ -8,6 +8,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     private var window: NSWindow!
     private var status: NSTextField!
     private var pairedBadge: NSTextField!
+    private var phoneStatusLabel: NSTextField!
     private var process: Process?
     private var mirrorApplication: NSRunningApplication?
     private let pairingHost = PairingHost()
@@ -20,12 +21,21 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     private var unpairButton: NSButton!
     private var audioForwardCheckbox: NSButton!
     private var screenOffCheckbox: NSButton!
+    private var autoClipboardCheckbox: NSButton!
+    private var qualityPresetPopup: NSPopUpButton!
+    private var cameraFacingPopup: NSPopUpButton!
     private var lastMirrorMode: String?
     private var lastMirrorSerial: String?
     private var navPanel: NSPanel?
     private var navActionButtons: [NSButton] = []
     private var navToggleButton: NSButton?
     private var navAudioButton: NSButton?
+    private var statusItem: NSStatusItem?
+    private var menuStatusLine: NSMenuItem?
+    private var phoneStatusTimer: Timer?
+    private var clipboardWatchTimer: Timer?
+    private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
+    private var lastReceivedPhoneClip: String = ""
     private var navCollapsed = false
     private var phoneFilesPanel: PhoneFilesPanel?
     private var logPanel: NSPanel?
@@ -44,7 +54,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
 
     func applicationDidFinishLaunching(_ note: Notification) {
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 880, height: 690),
+            contentRect: NSRect(x: 0, y: 0, width: 880, height: 725),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -88,6 +98,12 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                 self?.record("Received file: \(url.path)")
             }
         }
+        pairingHost.onClipboardReceived = { [weak self] text in
+            DispatchQueue.main.async {
+                self?.lastReceivedPhoneClip = text
+                self?.lastPasteboardChangeCount = NSPasteboard.general.changeCount
+            }
+        }
         pairingHost.onNotificationReceived = { [weak self] appName, title, body, _, isCall in
             self?.postMacNotification(appName: appName, title: title, body: body, isCall: isCall)
         }
@@ -102,9 +118,20 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         }
 
         setupMacNotifications()
+        setupMenuBarItem()
         refreshPairedUI(paired: pairingHost.isPaired, deviceName: pairingHost.pairedDeviceName)
         pairingHost.startIfPaired()
+        startPhoneStatusPolling()
+        startClipboardWatcher()
         record("NearDoc opened")
+    }
+
+    func application(_ sender: NSApplication, openFiles filenames: [String]) {
+        let urls = filenames.map { URL(fileURLWithPath: $0) }
+        if !urls.isEmpty {
+            sendFiles(urls)
+        }
+        sender.reply(toOpenOrPrint: .success)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -117,6 +144,10 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        phoneStatusTimer?.invalidate()
+        phoneStatusTimer = nil
+        clipboardWatchTimer?.invalidate()
+        clipboardWatchTimer = nil
         process?.terminate()
         process = nil
         wirelessQrPairer?.stop(clearQR: false)
@@ -217,7 +248,11 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         pairedBadge.font = .systemFont(ofSize: 13, weight: .medium)
         pairedBadge.textColor = .secondaryLabelColor
 
-        let subtitle = NSTextField(wrappingLabelWithString: "Private, local-only Mac ↔ Android companion: low-latency mirroring, trackpad navigation, drag-and-drop files, clipboard sync, notifications, and camera preview.")
+        phoneStatusLabel = NSTextField(labelWithString: "")
+        phoneStatusLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        phoneStatusLabel.textColor = .secondaryLabelColor
+
+        let subtitle = NSTextField(wrappingLabelWithString: "Private, local-only Mac ↔ Android companion: low-latency mirroring, Mac audio, trackpad navigation, drag-and-drop files, clipboard sync, notifications, and camera preview.")
         subtitle.maximumNumberOfLines = 0
         subtitle.textColor = .secondaryLabelColor
 
@@ -225,9 +260,9 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         let controlsStack = NSStackView()
         controlsStack.orientation = .vertical
         controlsStack.alignment = .leading
-        controlsStack.spacing = 11
+        controlsStack.spacing = 10
 
-        let mirrorHeader = sectionHeader("SCREEN MIRRORING & CAMERA (USB / WI-FI)")
+        let mirrorHeader = sectionHeader("SCREEN MIRRORING, AUDIO & CAMERA (USB / WI-FI)")
         let wifi = makeButton("Connect over Wi-Fi (No USB)", action: #selector(connectWiFi))
         let pairWifiQr = makeButton("Pair Wi-Fi (QR)", action: #selector(pairWirelessDebuggingQR))
         let pairWifiCode = makeButton("Pair Wi-Fi (Code)", action: #selector(pairWirelessDebugging))
@@ -235,21 +270,36 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         let stop = makeButton("Stop", action: #selector(stopMirror))
         let mirrorRow1 = row([wifi, pairWifiQr, pairWifiCode, connect, stop])
 
-        let recordBtn = makeButton("Record mirror…", action: #selector(recordMirror))
-        let cameraBtn = makeButton("Phone camera preview", action: #selector(cameraPreview))
-        let floatBtn = makeButton("Phone Controls bar", action: #selector(openFloatingNavManual))
+        let screenshotBtn = makeButton("📸 Screenshot", action: #selector(takePhoneScreenshot))
+        let recordBtn = makeButton("Record…", action: #selector(recordMirror))
+        let cameraBtn = makeButton("Camera preview", action: #selector(cameraPreview))
+        cameraFacingPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        cameraFacingPopup.addItems(withTitles: ["Front Cam", "Rear Cam"])
+        cameraFacingPopup.selectItem(at: UserDefaults.standard.integer(forKey: "neardoc.cameraFacing"))
+        cameraFacingPopup.target = self
+        cameraFacingPopup.action = #selector(cameraFacingChanged)
+        let floatBtn = makeButton("Controls bar", action: #selector(openFloatingNavManual))
         let logsBtn = makeButton("Show log", action: #selector(showLog))
-        let mirrorRow2 = row([recordBtn, cameraBtn, floatBtn, logsBtn])
+        let mirrorRow2 = row([screenshotBtn, recordBtn, cameraBtn, cameraFacingPopup, floatBtn, logsBtn])
 
-        audioForwardCheckbox = NSButton(checkboxWithTitle: "Play phone audio on Mac", target: self, action: #selector(audioForwardCheckboxChanged))
+        qualityPresetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        qualityPresetPopup.addItems(withTitles: ["Quality: Balanced", "Quality: Crisp (1440p)", "Quality: Low-bandwidth"])
+        qualityPresetPopup.selectItem(at: UserDefaults.standard.integer(forKey: "neardoc.qualityPreset"))
+        qualityPresetPopup.target = self
+        qualityPresetPopup.action = #selector(qualityPresetChanged)
+
+        audioForwardCheckbox = NSButton(checkboxWithTitle: "Play audio on Mac", target: self, action: #selector(audioForwardCheckboxChanged))
         let forwardAudioDefault = (UserDefaults.standard.object(forKey: "neardoc.forwardAudio") as? Bool) ?? true
         audioForwardCheckbox.state = forwardAudioDefault ? .on : .off
 
-        screenOffCheckbox = NSButton(checkboxWithTitle: "Keep phone screen off while mirroring", target: self, action: #selector(screenOffCheckboxChanged))
+        screenOffCheckbox = NSButton(checkboxWithTitle: "Keep phone screen off", target: self, action: #selector(screenOffCheckboxChanged))
         screenOffCheckbox.state = UserDefaults.standard.bool(forKey: "neardoc.keepScreenOff") ? .on : .off
 
-        let optionsRow = row([audioForwardCheckbox, screenOffCheckbox])
-        optionsRow.spacing = 16
+        autoClipboardCheckbox = NSButton(checkboxWithTitle: "Auto-sync Mac clipboard", target: self, action: #selector(autoClipboardChanged))
+        autoClipboardCheckbox.state = UserDefaults.standard.bool(forKey: "neardoc.autoClipboard") ? .on : .off
+
+        let optionsRow = row([qualityPresetPopup, audioForwardCheckbox, screenOffCheckbox])
+        optionsRow.spacing = 12
 
         let navHeader = sectionHeader("PHONE NAVIGATION — BUTTONS & SWIPE GESTURES")
         let backBtn = makeButton("◀ Back", action: #selector(sendBackKey))
@@ -290,7 +340,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         sendClipboardButton = makeButton("Sync Mac clipboard", action: #selector(sendClipboardToPhone))
         let pairQR = makeButton("Pair phone with QR", action: #selector(beginPairingQR))
         unpairButton = makeButton("Unpair", action: #selector(unpairPhone))
-        let pairRow = row([sendClipboardButton, pairQR, unpairButton])
+        let pairRow = row([sendClipboardButton, pairQR, unpairButton, autoClipboardCheckbox])
 
         [mirrorHeader, mirrorRow1, mirrorRow2, optionsRow,
          navHeader, navButtonRow, navGestureRow, shadeRow, navHint,
@@ -300,7 +350,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         controlsStack.setCustomSpacing(16, after: optionsRow)
         controlsStack.setCustomSpacing(18, after: navHint)
 
-        status = NSTextField(wrappingLabelWithString: "Ready. Start USB or Wi-Fi mirroring, or send files directly to your Android phone.")
+        status = NSTextField(wrappingLabelWithString: "Ready. Start USB or Wi-Fi mirroring, or drop files onto the NearDoc Dock icon to send.")
         status.maximumNumberOfLines = 4
         status.font = .systemFont(ofSize: 13)
 
@@ -316,7 +366,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         qrHint.maximumNumberOfLines = 3
         qrHint.isHidden = true
 
-        [logo, title, pairedBadge, subtitle, controlsStack, status, qrView, qrHint].forEach {
+        [logo, title, pairedBadge, phoneStatusLabel, subtitle, controlsStack, status, qrView, qrHint].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview($0)
         }
@@ -329,6 +379,9 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
 
             title.leadingAnchor.constraint(equalTo: logo.trailingAnchor, constant: 14),
             title.topAnchor.constraint(equalTo: logo.topAnchor, constant: 2),
+
+            phoneStatusLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -28),
+            phoneStatusLabel.centerYAnchor.constraint(equalTo: title.centerYAnchor),
 
             pairedBadge.leadingAnchor.constraint(equalTo: title.leadingAnchor),
             pairedBadge.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 2),
@@ -585,16 +638,20 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     }
 
     @objc private func sendFileToPhone() {
-        if activePushProcess?.isRunning == true {
-            status.stringValue = "A USB file transfer is already in progress. Pause or stop it first."
-            return
-        }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.prompt = "Send to Phone"
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
-        let urls = panel.urls
+        sendFiles(panel.urls)
+    }
+
+    private func sendFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if activePushProcess?.isRunning == true {
+            status.stringValue = "A file transfer is already in progress. Pause or stop it first."
+            return
+        }
 
         // Fast path: push immediately over ADB (works over USB or Wi-Fi even if Android app is closed!)
         if let serial = activeAdbSerial() {
@@ -726,6 +783,40 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         }
     }
 
+    @objc private func qualityPresetChanged() {
+        let idx = qualityPresetPopup.indexOfSelectedItem
+        UserDefaults.standard.set(idx, forKey: "neardoc.qualityPreset")
+        if process?.isRunning == true, let mode = lastMirrorMode {
+            status.stringValue = "Applying \(qualityPresetPopup.titleOfSelectedItem ?? "quality preset")…"
+            if mode == "wifi" { connectWiFi() } else { connectUSB() }
+        }
+    }
+
+    @objc private func cameraFacingChanged() {
+        UserDefaults.standard.set(cameraFacingPopup.indexOfSelectedItem, forKey: "neardoc.cameraFacing")
+    }
+
+    @objc private func autoClipboardChanged() {
+        let enabled = (autoClipboardCheckbox.state == .on)
+        UserDefaults.standard.set(enabled, forKey: "neardoc.autoClipboard")
+        lastPasteboardChangeCount = NSPasteboard.general.changeCount
+        status.stringValue = enabled ? "Auto-sync enabled: copied Mac text will queue for your phone automatically." : "Auto-sync Mac clipboard turned off."
+    }
+
+    private func mirrorVideoFlags(isWifi: Bool) -> [String] {
+        let preset = qualityPresetPopup?.indexOfSelectedItem ?? 0
+        switch preset {
+        case 1: // Crisp (1440p)
+            return ["--max-size=1440", "--video-bit-rate=\(isWifi ? "8M" : "12M")", "--max-fps=60", "--video-codec=h264"]
+        case 2: // Low-bandwidth
+            return ["--max-size=720", "--video-bit-rate=2M", "--max-fps=30", "--video-codec=h264"]
+        default: // Balanced
+            return isWifi
+                ? ["--max-size=1024", "--video-bit-rate=4M", "--max-fps=60", "--video-codec=h264"]
+                : ["--max-size=1280", "--video-bit-rate=8M", "--max-fps=60", "--video-codec=h264"]
+        }
+    }
+
     private func mirrorAudioFlags() -> [String] {
         if audioForwardCheckbox?.state == .on {
             return ["--audio-source=output", "--audio-codec=opus", "--audio-bit-rate=128K", "--audio-buffer=50"]
@@ -739,6 +830,154 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             flags.append("--turn-screen-off")
         }
         return flags
+    }
+
+    // MARK: - Menu Bar, Live Phone Status, Auto Clipboard & Screenshot
+
+    private func setupMenuBarItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let btn = item.button {
+            if let img = NSImage(systemSymbolName: "iphone.radiowaves.left.and.right", accessibilityDescription: "NearDoc") {
+                img.isTemplate = true
+                btn.image = img
+            } else {
+                btn.title = "NearDoc"
+            }
+            btn.toolTip = "NearDoc"
+        }
+        let menu = NSMenu()
+        let statusLine = NSMenuItem(title: "NearDoc · Ready", action: nil, keyEquivalent: "")
+        statusLine.isEnabled = false
+        menuStatusLine = statusLine
+        menu.addItem(statusLine)
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Show NearDoc Window", action: #selector(reopenMainWindow), keyEquivalent: "")
+        menu.addItem(withTitle: "Connect over Wi-Fi", action: #selector(connectWiFi), keyEquivalent: "")
+        menu.addItem(withTitle: "Connect over USB", action: #selector(connectUSB), keyEquivalent: "")
+        menu.addItem(withTitle: "Stop Mirroring", action: #selector(stopMirror), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Take Phone Screenshot → Mac", action: #selector(takePhoneScreenshot), keyEquivalent: "")
+        menu.addItem(withTitle: "Sync Mac Clipboard", action: #selector(sendClipboardToPhone), keyEquivalent: "")
+        menu.addItem(withTitle: "Send File to Phone…", action: #selector(sendFileToPhone), keyEquivalent: "")
+        menu.addItem(withTitle: "Open Received Folder", action: #selector(openReceivedFolder), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit NearDoc", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        item.menu = menu
+        statusItem = item
+    }
+
+    private func startPhoneStatusPolling() {
+        pollPhoneStatus()
+        phoneStatusTimer = Timer.scheduledTimer(withTimeInterval: 20.0, repeats: true) { [weak self] _ in
+            self?.pollPhoneStatus()
+        }
+    }
+
+    private func pollPhoneStatus() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            guard let serial = self.activeAdbSerial() else {
+                DispatchQueue.main.async {
+                    self.phoneStatusLabel?.stringValue = ""
+                    let pairedText = self.pairingHost.isPaired ? "Paired (\(self.pairingHost.pairedDeviceName))" : "Not connected"
+                    self.menuStatusLine?.title = "NearDoc · \(pairedText)"
+                }
+                return
+            }
+            let cmd = "dumpsys battery | grep -E 'level:|status:'; df -h /data | tail -n 1"
+            guard let out = try? self.run(ToolLocator.adbPath(), ["-s", serial, "shell", cmd]) else { return }
+            var level = -1
+            var charging = false
+            var avail = ""
+            for raw in out.components(separatedBy: .newlines) {
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                if line.hasPrefix("level:") {
+                    level = Int(line.replacingOccurrences(of: "level:", with: "").trimmingCharacters(in: .whitespaces)) ?? -1
+                } else if line.hasPrefix("status:") {
+                    let st = Int(line.replacingOccurrences(of: "status:", with: "").trimmingCharacters(in: .whitespaces)) ?? 0
+                    charging = (st == 2 || st == 5)
+                } else if line.contains("/data") || line.contains("G ") || line.contains("M ") {
+                    let cols = line.split(whereSeparator: \.isWhitespace).map(String.init)
+                    if cols.count >= 4 { avail = cols[3] }
+                }
+            }
+            var parts: [String] = []
+            if level >= 0 {
+                parts.append("\(charging ? "⚡" : "🔋") \(level)%")
+            }
+            if !avail.isEmpty {
+                parts.append("\(avail) free")
+            }
+            parts.append(serial.contains(":") ? "Wi-Fi" : "USB")
+            let summary = parts.joined(separator: " · ")
+            DispatchQueue.main.async {
+                self.phoneStatusLabel?.stringValue = summary
+                self.menuStatusLine?.title = "Phone: \(summary)"
+            }
+        }
+    }
+
+    private func startClipboardWatcher() {
+        lastPasteboardChangeCount = NSPasteboard.general.changeCount
+        clipboardWatchTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.checkMacClipboardChanged()
+        }
+    }
+
+    private func checkMacClipboardChanged() {
+        guard autoClipboardCheckbox?.state == .on, pairingHost.isPaired else { return }
+        let currentCount = NSPasteboard.general.changeCount
+        guard currentCount != lastPasteboardChangeCount else { return }
+        lastPasteboardChangeCount = currentCount
+        guard let text = NSPasteboard.general.string(forType: .string),
+              !text.isEmpty,
+              text != lastReceivedPhoneClip else { return }
+        if pairingHost.queueClipboardForPhone(text) {
+            record("Auto-queued Mac clipboard (\(text.count) chars) for phone")
+        }
+    }
+
+    @objc private func takePhoneScreenshot() {
+        status.stringValue = "Capturing phone screenshot…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            guard let serial = self.activeAdbSerial() else {
+                DispatchQueue.main.async { self.status.stringValue = "No USB or Wi-Fi ADB phone connected for screenshot." }
+                return
+            }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: ToolLocator.adbPath())
+            proc.arguments = ["-s", serial, "exec-out", "screencap", "-p"]
+            proc.environment = self.toolEnvironment()
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = Pipe()
+            do {
+                try proc.run()
+                let pngData = pipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                guard proc.terminationStatus == 0, pngData.count > 64, let image = NSImage(data: pngData) else {
+                    DispatchQueue.main.async { self.status.stringValue = "Screenshot failed (ensure phone is unlocked)." }
+                    return
+                }
+                let fmt = DateFormatter()
+                fmt.dateFormat = "yyyyMMdd-HHmmss"
+                let fileName = "NearDoc-Screenshot-\(fmt.string(from: Date())).png"
+                let dest = self.pairingHost.receivedFilesDirectory().appendingPathComponent(fileName)
+                try pngData.write(to: dest)
+                DispatchQueue.main.async {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.writeObjects([image])
+                    self.lastPasteboardChangeCount = NSPasteboard.general.changeCount
+                    self.status.stringValue = "Screenshot copied to Mac clipboard & saved to Downloads/NearDoc/\(fileName)."
+                    self.record("Saved screenshot: \(dest.path)")
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.status.stringValue = "Screenshot failed: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     // MARK: - Screen Mirroring, Recording & Camera
@@ -768,10 +1007,11 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             status.stringValue = "No USB or Wi-Fi ADB phone connected for camera preview."
             return
         }
+        let facing = (cameraFacingPopup?.indexOfSelectedItem == 1) ? "back" : "front"
         // Camera mode works over USB or Wi-Fi, uses --camera-size (not --max-size), and must NOT pass control flags.
         launchScrcpy(
-            ["-s", serial, "--video-source=camera", "--camera-facing=front", "--camera-size=1280x720", "--no-audio"],
-            statusText: "Showing front phone camera preview from \(serial).",
+            ["-s", serial, "--video-source=camera", "--camera-facing=\(facing)", "--camera-size=1280x720", "--no-audio"],
+            statusText: "Showing \(facing) phone camera preview from \(serial).",
             endLabel: "Camera preview ended"
         )
     }
@@ -1095,7 +1335,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                 DispatchQueue.main.async {
                     self.lastMirrorMode = "wifi"
                     self.launchScrcpy(
-                        ["-s", endpoint, "--max-size=1024", "--video-bit-rate=4M", "--max-fps=60", "--video-codec=h264", "--mouse=sdk", "--keyboard=sdk"] + self.mirrorAudioFlags() + self.mirrorConvenienceFlags(),
+                        ["-s", endpoint] + self.mirrorVideoFlags(isWifi: true) + ["--mouse=sdk", "--keyboard=sdk"] + self.mirrorAudioFlags() + self.mirrorConvenienceFlags(),
                         statusText: "Wi-Fi mirror opened at \(endpoint). Drag Mac files onto the mirror window, or open Phone Files to drag out.",
                         endLabel: "Wi-Fi mirroring ended"
                     )
@@ -1151,7 +1391,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             }
             lastMirrorMode = "usb"
             launchScrcpy(
-                ["--select-usb", "--max-size=1280", "--video-bit-rate=8M", "--max-fps=60", "--video-codec=h264", "--mouse=sdk", "--keyboard=sdk"] + mirrorAudioFlags() + mirrorConvenienceFlags(),
+                ["--select-usb"] + mirrorVideoFlags(isWifi: false) + ["--mouse=sdk", "--keyboard=sdk"] + mirrorAudioFlags() + mirrorConvenienceFlags(),
                 statusText: "USB mirror opened. Drag Mac files onto the mirror window, or open Phone Files to drag out.",
                 endLabel: "Mirroring ended"
             )
@@ -1169,7 +1409,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     private func showFloatingNav() {
         if navPanel == nil {
             let panel = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 980, height: 48),
+                contentRect: NSRect(x: 0, y: 0, width: 1030, height: 48),
                 styleMask: [.titled, .closable, .miniaturizable, .utilityWindow, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
@@ -1192,6 +1432,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                 makeButton("🔔 Notifs", action: #selector(openNotifications)),
                 makeButton("⚙ Panel", action: #selector(openQuickPanel)),
                 makeButton("📂 Files", action: #selector(openPhoneFilesPanel)),
+                makeButton("📸", action: #selector(takePhoneScreenshot)),
                 audioBtn,
                 makeButton("📞 Answer", action: #selector(acceptCall)),
                 makeButton("📵 Decline", action: #selector(declineCall)),
@@ -1208,7 +1449,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             panel.contentView = stack
 
             if let screen = NSScreen.main?.visibleFrame {
-                let x = screen.midX - 490
+                let x = screen.midX - 515
                 let y = screen.minY + 48
                 panel.setFrameOrigin(NSPoint(x: x, y: y))
             }
@@ -1225,7 +1466,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         navActionButtons.forEach { $0.isHidden = navCollapsed }
         navToggleButton?.title = navCollapsed ? "+ Controls" : "−"
         var frame = panel.frame
-        frame.size.width = navCollapsed ? 128 : 980
+        frame.size.width = navCollapsed ? 128 : 1030
         panel.setFrame(frame, display: true, animate: true)
     }
 
