@@ -25,6 +25,8 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     private var navToggleButton: NSButton?
     private var navCollapsed = false
     private var phoneFilesPanel: PhoneFilesPanel?
+    private var logPanel: NSPanel?
+    private var logTextView: NSTextView?
     private var wirelessQrPairer: WirelessQrPairer?
     private var activePushProcess: Process?
     private var pushPaused = false
@@ -1140,7 +1142,75 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     }
 
     @objc private func stopMirror() { process?.terminate(); process = nil; hideFloatingNav(); status.stringValue = "Mirroring stopped."; record("Mirror stopped by user") }
-    @objc private func showLog() { let alert = NSAlert(); alert.messageText = "NearDoc diagnostic log"; alert.informativeText = log.joined(separator: "\n"); alert.addButton(withTitle: "Close"); alert.runModal() }
+    @objc private func showLog() {
+        if logPanel == nil {
+            let panel = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .utilityWindow],
+                backing: .buffered,
+                defer: false
+            )
+            panel.title = "NearDoc Diagnostic Log"
+            panel.minSize = NSSize(width: 440, height: 260)
+            panel.isReleasedWhenClosed = false
+
+            let root = NSView()
+            let scroll = NSScrollView()
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .bezelBorder
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+
+            let tv = NSTextView()
+            tv.isEditable = false
+            tv.isSelectable = true
+            tv.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+            tv.textContainerInset = NSSize(width: 8, height: 8)
+            tv.autoresizingMask = [.width]
+            scroll.documentView = tv
+
+            let copyBtn = makeButton("Copy Log", action: #selector(copyDiagnosticLog))
+            let clearBtn = makeButton("Clear", action: #selector(clearDiagnosticLog))
+            let closeBtn = makeButton("Close", action: #selector(closeDiagnosticLog))
+            closeBtn.keyEquivalent = "\u{1b}"
+            let btnRow = row([copyBtn, clearBtn, closeBtn])
+            btnRow.translatesAutoresizingMaskIntoConstraints = false
+
+            root.addSubview(scroll)
+            root.addSubview(btnRow)
+            NSLayoutConstraint.activate([
+                scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+                scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+                scroll.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+                scroll.bottomAnchor.constraint(equalTo: btnRow.topAnchor, constant: -10),
+                btnRow.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
+                btnRow.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12)
+            ])
+
+            panel.contentView = root
+            panel.center()
+            logPanel = panel
+            logTextView = tv
+        }
+        logTextView?.string = log.isEmpty ? "No diagnostic events yet." : log.joined(separator: "\n")
+        logTextView?.scrollToEndOfDocument(nil)
+        logPanel?.deminiaturize(nil)
+        logPanel?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func copyDiagnosticLog() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(log.joined(separator: "\n"), forType: .string)
+        status.stringValue = "Copied diagnostic log to clipboard."
+    }
+
+    @objc private func clearDiagnosticLog() {
+        log.removeAll()
+        logTextView?.string = "No diagnostic events yet."
+    }
+
+    @objc private func closeDiagnosticLog() {
+        logPanel?.orderOut(nil)
+    }
     private func record(_ text: String) {
         let row = "\(ISO8601DateFormatter().string(from: Date()))  \(text)"
         if Thread.isMainThread {
