@@ -3,8 +3,8 @@ import CoreImage
 import UserNotifications
 
 @main
-final class LinkBridgeApp: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
-    static var retained: LinkBridgeApp?
+final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    static var retained: NearDocApp?
     private var window: NSWindow!
     private var status: NSTextField!
     private var pairedBadge: NSTextField!
@@ -33,7 +33,7 @@ final class LinkBridgeApp: NSObject, NSApplicationDelegate, UNUserNotificationCe
 
     static func main() {
         let app = NSApplication.shared
-        let delegate = LinkBridgeApp(); retained = delegate; app.delegate = delegate
+        let delegate = NearDocApp(); retained = delegate; app.delegate = delegate
         app.setActivationPolicy(.regular); app.run()
     }
 
@@ -381,7 +381,7 @@ final class LinkBridgeApp: NSObject, NSApplicationDelegate, UNUserNotificationCe
     }
 
     private func logoImage() -> NSImage? {
-        guard let path = Bundle.main.path(forResource: "LinkBridgeLogo", ofType: "png") else { return nil }
+        guard let path = Bundle.main.path(forResource: "NearDocLogo", ofType: "png") else { return nil }
         return NSImage(contentsOfFile: path)
     }
 
@@ -900,7 +900,7 @@ final class LinkBridgeApp: NSObject, NSApplicationDelegate, UNUserNotificationCe
         alert.addButton(withTitle: "Cancel")
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
         field.placeholderString = "e.g. 192.168.1.50:41892"
-        if let saved = UserDefaults.standard.string(forKey: "linkbridge.wifi.endpoint") {
+        if let saved = UserDefaults.standard.string(forKey: "neardoc.wifi.endpoint") {
             field.stringValue = saved
         }
         alert.accessoryView = field
@@ -927,7 +927,7 @@ final class LinkBridgeApp: NSObject, NSApplicationDelegate, UNUserNotificationCe
             process.terminate()
             self.process = nil
         }
-        let savedKey = "linkbridge.wifi.endpoint"
+        let savedKey = "neardoc.wifi.endpoint"
         status.stringValue = "Connecting to your Android phone over Wi-Fi…"
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in

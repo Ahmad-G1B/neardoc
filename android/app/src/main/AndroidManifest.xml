@@ -6,7 +6,7 @@
     <application
         android:allowBackup="false"
         android:label="NearDoc"
-        android:icon="@drawable/ic_linkbridge"
+        android:icon="@drawable/ic_neardoc"
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="false">
         <activity android:name=".MainActivity" android:exported="true">

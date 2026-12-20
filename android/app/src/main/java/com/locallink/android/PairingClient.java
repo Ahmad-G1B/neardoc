@@ -33,7 +33,7 @@ import javax.crypto.spec.SecretKeySpec;
  * Local-network authenticated client for NearDoc (QR pairing, file transfer, clipboard sync).
  */
 final class PairingClient {
-    private static final String PREFS = "linkbridge_pair";
+    private static final String PREFS = "neardoc_pair";
     private static final String KEY_HOST = "host";
     private static volatile boolean transferPaused = false;
     private static volatile boolean transferCancelled = false;
@@ -145,7 +145,7 @@ final class PairingClient {
             } catch (Exception error) {
                 callback.onComplete(false, "Pairing failed: " + describe(error));
             }
-        }, "LinkBridgePairing").start();
+        }, "NearDocPairing").start();
     }
 
     static void ping(PairedMac mac, StatusCallback callback) {
@@ -166,7 +166,7 @@ final class PairingClient {
             } catch (Exception error) {
                 callback.onComplete(false, "Mac unreachable: " + describe(error));
             }
-        }, "LinkBridgePing").start();
+        }, "NearDocPing").start();
     }
 
     static void pushClipboard(PairedMac mac, String text, StatusCallback callback) {
@@ -188,7 +188,7 @@ final class PairingClient {
             } catch (Exception error) {
                 callback.onComplete(false, "Clipboard send failed: " + describe(error));
             }
-        }, "LinkBridgeClipPush").start();
+        }, "NearDocClipPush").start();
     }
 
     static void pullClipboard(PairedMac mac, TextCallback callback) {
@@ -211,7 +211,7 @@ final class PairingClient {
             } catch (Exception error) {
                 callback.onComplete(false, "Clipboard fetch failed: " + describe(error));
             }
-        }, "LinkBridgeClipPull").start();
+        }, "NearDocClipPull").start();
     }
 
     static void pushNotification(PairedMac mac, String appName, String title, String body, String notifKey, boolean isCall) {
@@ -326,7 +326,7 @@ final class PairingClient {
                 activeTransferSocket = null;
                 if (tempCopy != null) tempCopy.delete();
             }
-        }, "LinkBridgeFileSend").start();
+        }, "NearDocFileSend").start();
     }
 
     static void pollPending(Context context, PairedMac mac, PendingCallback callback) {
@@ -358,7 +358,7 @@ final class PairingClient {
             } catch (Exception error) {
                 callback.onError(describe(error));
             }
-        }, "LinkBridgePoll").start();
+        }, "NearDocPoll").start();
     }
 
     private static void downloadFileFromMac(Context context, PairedMac mac, String fileId, String fileName, PendingCallback callback) {

@@ -71,7 +71,7 @@ public final class ScreenShareService extends Service {
             int h = getResources().getDisplayMetrics().heightPixels * w / getResources().getDisplayMetrics().widthPixels;
             int density = getResources().getDisplayMetrics().densityDpi;
             reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
-            captureThread = new android.os.HandlerThread("LinkBridgeCapture"); captureThread.start();
+            captureThread = new android.os.HandlerThread("NearDocCapture"); captureThread.start();
             reader.setOnImageAvailableListener(r -> {
                 Image image = null;
                 try {

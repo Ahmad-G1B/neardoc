@@ -9,10 +9,10 @@ ZIP="$ROOT/dist/NearDoc-macOS.zip"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$ROOT/dist" "$ROOT/build/module-cache"
 
 if [ -f "$ROOT/macos/Resources/Bridge.icns" ]; then
-  cp "$ROOT/macos/Resources/Bridge.icns" "$APP/Contents/Resources/LinkBridge.icns"
+  cp "$ROOT/macos/Resources/Bridge.icns" "$APP/Contents/Resources/NearDoc.icns"
 fi
 if [ -f "$ROOT/macos/Resources/BridgeLogo.png" ]; then
-  cp "$ROOT/macos/Resources/BridgeLogo.png" "$APP/Contents/Resources/LinkBridgeLogo.png"
+  cp "$ROOT/macos/Resources/BridgeLogo.png" "$APP/Contents/Resources/NearDocLogo.png"
 fi
 
 cat > "$APP/Contents/Info.plist" <<'EOF'
@@ -25,7 +25,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<key>CFBundleExecutable</key>
 	<string>NearDoc</string>
 	<key>CFBundleIconFile</key>
-	<string>LinkBridge.icns</string>
+	<string>NearDoc.icns</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.shahnawaz.neardoc.mac</string>
 	<key>CFBundleName</key>

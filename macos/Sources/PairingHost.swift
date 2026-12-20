@@ -13,11 +13,11 @@ struct QueuedMacFile {
 /// Persistent local-network server for NearDoc.
 /// Handles one-time QR pairing (HMAC-SHA256), high-speed streaming file transfer, and clipboard sync.
 final class PairingHost {
-    private static let tokenKey = "linkbridge.paired.token"
-    private static let deviceNameKey = "linkbridge.paired.deviceName"
+    private static let tokenKey = "neardoc.paired.token"
+    private static let deviceNameKey = "neardoc.paired.deviceName"
     private static let maxFileBytes: Int64 = 20 * 1024 * 1024 * 1024 // 20 GB
 
-    private let ioQueue = DispatchQueue(label: "com.linkbridge.net", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.neardoc.net", qos: .userInitiated)
     private var listener: NWListener?
     private var activePort: UInt16 = 0
     private var hostAddress = ""
