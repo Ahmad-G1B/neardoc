@@ -2,16 +2,68 @@ import AppKit
 import CoreImage
 import UserNotifications
 
+private final class CardView: NSView {
+    var cornerRadius: CGFloat = 14
+    var fillAlpha: CGFloat = 0.58
+    var borderAlpha: CGFloat = 0.32
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        layer.cornerRadius = cornerRadius
+        layer.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(fillAlpha).cgColor
+        layer.borderColor = NSColor.separatorColor.withAlphaComponent(borderAlpha).cgColor
+        layer.borderWidth = 1
+    }
+}
+
+private final class PillView: NSView {
+    var pillTint: NSColor = .secondaryLabelColor {
+        didSet { needsDisplay = true }
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        layer.cornerRadius = 11
+        layer.backgroundColor = pillTint.withAlphaComponent(0.14).cgColor
+        layer.borderColor = pillTint.withAlphaComponent(0.30).cgColor
+        layer.borderWidth = 1
+    }
+}
+
 @main
 final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     static var retained: NearDocApp?
+    private let defaultWindowWidth: CGFloat = 836
+    private let qrExpandedWindowWidth: CGFloat = 1076
     private var window: NSWindow!
     private var status: NSTextField!
     private var pairedBadge: NSTextField!
+    private var pairedPill: PillView!
+    private var pairedDot: NSView!
     private var phoneStatusLabel: NSTextField!
+    private var phoneStatusPill: PillView!
     private var process: Process?
     private var mirrorApplication: NSRunningApplication?
     private let pairingHost = PairingHost()
+    private var qrCard: CardView!
     private var qrView: NSImageView!
     private var qrHint: NSTextField!
     private var sendFileButton: NSButton!
@@ -27,6 +79,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     private var lastMirrorMode: String?
     private var lastMirrorSerial: String?
     private var navPanel: NSPanel?
+    private var navStack: NSStackView?
     private var navActionButtons: [NSButton] = []
     private var navToggleButton: NSButton?
     private var navAudioButton: NSButton?
@@ -54,12 +107,15 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
 
     func applicationDidFinishLaunching(_ note: Notification) {
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 880, height: 725),
-            styleMask: [.titled, .closable, .miniaturizable],
+            contentRect: NSRect(x: 0, y: 0, width: defaultWindowWidth, height: 678),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.title = "NearDoc"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
         window.center()
         window.contentView = makeView()
@@ -78,13 +134,13 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             DispatchQueue.main.async {
                 guard let self else { return }
                 if let code {
-                    self.qrView.image = self.makeQRCode(code)
-                    self.qrView.isHidden = false
-                    self.qrHint.isHidden = false
+                    self.setQRVisible(
+                        true,
+                        image: self.makeQRCode(code),
+                        hint: "Scan with NearDoc on your phone. Keep both devices on the same Wi-Fi."
+                    )
                 } else {
-                    self.qrView.image = nil
-                    self.qrView.isHidden = true
-                    self.qrHint.isHidden = true
+                    self.setQRVisible(false)
                 }
             }
         }
@@ -113,7 +169,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                 let anyActive = active || (self.activePushProcess?.isRunning == true)
                 self.pauseTransferButton.isEnabled = anyActive
                 self.stopTransferButton.isEnabled = anyActive
-                self.pauseTransferButton.title = paused ? "▶ Resume transfer" : "⏸ Pause transfer"
+                self.updatePauseButton(paused: paused)
             }
         }
 
@@ -235,52 +291,121 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     }
 
     private func makeView() -> NSView {
-        let root = NSView()
+        let root = NSVisualEffectView()
+        root.material = .underWindowBackground
+        root.blendingMode = .behindWindow
+        root.state = .active
 
+        // MARK: Hero Header
         let logo = NSImageView()
         logo.image = logoImage()
         logo.imageScaling = .scaleProportionallyUpOrDown
+        logo.wantsLayer = true
+        logo.layer?.cornerRadius = 11
+        logo.layer?.masksToBounds = true
 
         let title = NSTextField(labelWithString: "NearDoc")
-        title.font = .boldSystemFont(ofSize: 28)
+        title.font = .systemFont(ofSize: 23, weight: .bold)
 
-        pairedBadge = NSTextField(labelWithString: "Not paired over Wi-Fi")
-        pairedBadge.font = .systemFont(ofSize: 13, weight: .medium)
+        let tagline = NSTextField(labelWithString: "Private, local-only Mac ↔ Android companion")
+        tagline.font = .systemFont(ofSize: 12, weight: .regular)
+        tagline.textColor = .secondaryLabelColor
+
+        let titleStack = NSStackView(views: [title, tagline])
+        titleStack.orientation = .vertical
+        titleStack.alignment = .leading
+        titleStack.spacing = 1
+
+        let brandStack = NSStackView(views: [logo, titleStack])
+        brandStack.orientation = .horizontal
+        brandStack.alignment = .centerY
+        brandStack.spacing = 12
+
+        // Status Pills (top-right)
+        pairedPill = PillView()
+        pairedDot = NSView()
+        pairedDot.wantsLayer = true
+        pairedDot.layer?.cornerRadius = 3.5
+        pairedDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            pairedDot.widthAnchor.constraint(equalToConstant: 7),
+            pairedDot.heightAnchor.constraint(equalToConstant: 7)
+        ])
+        pairedBadge = NSTextField(labelWithString: "ADB Ready · Not Paired")
+        pairedBadge.font = .systemFont(ofSize: 11.5, weight: .medium)
         pairedBadge.textColor = .secondaryLabelColor
+        let pairedPillStack = NSStackView(views: [pairedDot, pairedBadge])
+        pairedPillStack.orientation = .horizontal
+        pairedPillStack.alignment = .centerY
+        pairedPillStack.spacing = 6
+        pairedPillStack.translatesAutoresizingMaskIntoConstraints = false
+        pairedPill.addSubview(pairedPillStack)
+        NSLayoutConstraint.activate([
+            pairedPillStack.leadingAnchor.constraint(equalTo: pairedPill.leadingAnchor, constant: 10),
+            pairedPillStack.trailingAnchor.constraint(equalTo: pairedPill.trailingAnchor, constant: -10),
+            pairedPillStack.topAnchor.constraint(equalTo: pairedPill.topAnchor, constant: 4),
+            pairedPillStack.bottomAnchor.constraint(equalTo: pairedPill.bottomAnchor, constant: -4)
+        ])
 
+        phoneStatusPill = PillView()
+        phoneStatusPill.pillTint = .systemBlue
+        phoneStatusPill.isHidden = true
+        let phoneIcon = makeSymbolView("iphone", size: 11.5, weight: .semibold, color: .systemBlue)
         phoneStatusLabel = NSTextField(labelWithString: "")
-        phoneStatusLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        phoneStatusLabel.textColor = .secondaryLabelColor
+        phoneStatusLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        phoneStatusLabel.textColor = .labelColor
+        let phonePillStack = NSStackView(views: [phoneIcon, phoneStatusLabel])
+        phonePillStack.orientation = .horizontal
+        phonePillStack.alignment = .centerY
+        phonePillStack.spacing = 5
+        phonePillStack.translatesAutoresizingMaskIntoConstraints = false
+        phoneStatusPill.addSubview(phonePillStack)
+        NSLayoutConstraint.activate([
+            phonePillStack.leadingAnchor.constraint(equalTo: phoneStatusPill.leadingAnchor, constant: 10),
+            phonePillStack.trailingAnchor.constraint(equalTo: phoneStatusPill.trailingAnchor, constant: -10),
+            phonePillStack.topAnchor.constraint(equalTo: phoneStatusPill.topAnchor, constant: 4),
+            phonePillStack.bottomAnchor.constraint(equalTo: phoneStatusPill.bottomAnchor, constant: -4)
+        ])
 
-        let subtitle = NSTextField(wrappingLabelWithString: "Private, local-only Mac ↔ Android companion: low-latency mirroring, Mac audio, trackpad navigation, drag-and-drop files, clipboard sync, notifications, and camera preview.")
-        subtitle.maximumNumberOfLines = 0
-        subtitle.textColor = .secondaryLabelColor
+        let pillsStack = NSStackView(views: [phoneStatusPill, pairedPill])
+        pillsStack.orientation = .vertical
+        pillsStack.alignment = .trailing
+        pillsStack.spacing = 5
 
-        // Left column: controls
-        let controlsStack = NSStackView()
-        controlsStack.orientation = .vertical
-        controlsStack.alignment = .leading
-        controlsStack.spacing = 10
+        let headerBar = NSView()
+        [brandStack, pillsStack].forEach {
+            $0.translatesAutoresizingMaskIntoConstraints = false
+            headerBar.addSubview($0)
+        }
+        NSLayoutConstraint.activate([
+            logo.widthAnchor.constraint(equalToConstant: 46),
+            logo.heightAnchor.constraint(equalToConstant: 46),
+            brandStack.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor),
+            brandStack.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+            pillsStack.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor),
+            pillsStack.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+            headerBar.heightAnchor.constraint(greaterThanOrEqualToConstant: 50)
+        ])
 
-        let mirrorHeader = sectionHeader("SCREEN MIRRORING, AUDIO & CAMERA (USB / WI-FI)")
-        let wifi = makeButton("Connect over Wi-Fi (No USB)", action: #selector(connectWiFi))
-        let pairWifiQr = makeButton("Pair Wi-Fi (QR)", action: #selector(pairWirelessDebuggingQR))
-        let pairWifiCode = makeButton("Pair Wi-Fi (Code)", action: #selector(pairWirelessDebugging))
-        let connect = makeButton("USB", action: #selector(connectUSB))
-        let stop = makeButton("Stop", action: #selector(stopMirror))
-        let mirrorRow1 = row([wifi, pairWifiQr, pairWifiCode, connect, stop])
+        // MARK: Card 1 — Mirroring, Audio & Camera
+        let wifi = makeButton("Connect over Wi-Fi", symbol: "wifi", accent: true, action: #selector(connectWiFi))
+        let pairWifiQr = makeButton("Pair Wi-Fi QR", symbol: "qrcode", action: #selector(pairWirelessDebuggingQR))
+        let pairWifiCode = makeButton("Pair Code", symbol: "key.fill", action: #selector(pairWirelessDebugging))
+        let connect = makeButton("USB", symbol: "cable.connector", action: #selector(connectUSB))
+        let stop = makeButton("Stop", symbol: "stop.fill", tint: .systemRed, action: #selector(stopMirror))
+        let mirrorRow1 = row([wifi, pairWifiQr, pairWifiCode, connect, makeSpacer(), stop])
 
-        let screenshotBtn = makeButton("📸 Screenshot", action: #selector(takePhoneScreenshot))
-        let recordBtn = makeButton("Record…", action: #selector(recordMirror))
-        let cameraBtn = makeButton("Camera preview", action: #selector(cameraPreview))
+        let screenshotBtn = makeButton("Screenshot", symbol: "camera.viewfinder", action: #selector(takePhoneScreenshot))
+        let recordBtn = makeButton("Record…", symbol: "record.circle", action: #selector(recordMirror))
+        let cameraBtn = makeButton("Camera", symbol: "video.fill", action: #selector(cameraPreview))
         cameraFacingPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         cameraFacingPopup.addItems(withTitles: ["Front Cam", "Rear Cam"])
         cameraFacingPopup.selectItem(at: UserDefaults.standard.integer(forKey: "neardoc.cameraFacing"))
         cameraFacingPopup.target = self
         cameraFacingPopup.action = #selector(cameraFacingChanged)
-        let floatBtn = makeButton("Controls bar", action: #selector(openFloatingNavManual))
-        let logsBtn = makeButton("Show log", action: #selector(showLog))
-        let mirrorRow2 = row([screenshotBtn, recordBtn, cameraBtn, cameraFacingPopup, floatBtn, logsBtn])
+        let floatBtn = makeButton("Controls Bar", symbol: "macwindow", action: #selector(openFloatingNavManual))
+        let logsBtn = makeButton("Log", symbol: "doc.text", action: #selector(showLog))
+        let mirrorRow2 = row([screenshotBtn, recordBtn, cameraBtn, cameraFacingPopup, makeSpacer(), floatBtn, logsBtn])
 
         qualityPresetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
         qualityPresetPopup.addItems(withTitles: ["Quality: Balanced", "Quality: Crisp (1440p)", "Quality: Low-bandwidth"])
@@ -295,139 +420,298 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         screenOffCheckbox = NSButton(checkboxWithTitle: "Keep phone screen off", target: self, action: #selector(screenOffCheckboxChanged))
         screenOffCheckbox.state = UserDefaults.standard.bool(forKey: "neardoc.keepScreenOff") ? .on : .off
 
-        autoClipboardCheckbox = NSButton(checkboxWithTitle: "Auto-sync Mac clipboard", target: self, action: #selector(autoClipboardChanged))
-        autoClipboardCheckbox.state = UserDefaults.standard.bool(forKey: "neardoc.autoClipboard") ? .on : .off
+        let optionsRow = row([qualityPresetPopup, audioForwardCheckbox, screenOffCheckbox, makeSpacer()])
+        optionsRow.spacing = 14
 
-        let optionsRow = row([qualityPresetPopup, audioForwardCheckbox, screenOffCheckbox])
-        optionsRow.spacing = 12
+        let mirrorCard = makeCard(
+            title: "Mirroring, Audio & Camera",
+            symbol: "display",
+            tint: .systemBlue,
+            content: [mirrorRow1, mirrorRow2, makeDivider(), optionsRow]
+        )
 
-        let navHeader = sectionHeader("PHONE NAVIGATION — BUTTONS & SWIPE GESTURES")
-        let backBtn = makeButton("◀ Back", action: #selector(sendBackKey))
-        let homeBtn = makeButton("● Home", action: #selector(sendHomeKey))
-        let recentsBtn = makeButton("▢ Recents", action: #selector(sendRecentsKey))
-        let powerBtn = makeButton("⏻ Wake / Sleep", action: #selector(sendPowerKey))
-        let navButtonRow = row([backBtn, homeBtn, recentsBtn, powerBtn])
+        // MARK: Card 2 — Phone Navigation & Calls
+        let backBtn = makeButton("Back", symbol: "chevron.left", action: #selector(sendBackKey))
+        let homeBtn = makeButton("Home", symbol: "circle", action: #selector(sendHomeKey))
+        let recentsBtn = makeButton("Recents", symbol: "square.on.square", action: #selector(sendRecentsKey))
+        let powerBtn = makeButton("Wake / Sleep", symbol: "power", action: #selector(sendPowerKey))
+        let navButtonRow = makeLabeledRow("System", views: [backBtn, homeBtn, recentsBtn, powerBtn])
 
-        let swipeBackBtn = makeButton("→ Swipe Back", action: #selector(swipeBackGesture))
-        let swipeHomeBtn = makeButton("↑ Swipe Home", action: #selector(swipeHomeGesture))
-        let swipeRecentsBtn = makeButton("↑ Hold Recents", action: #selector(swipeRecentsGesture))
-        let swipeCloseBtn = makeButton("✕ Swipe Up (Close)", action: #selector(swipeCloseAppGesture))
-        let navGestureRow = row([swipeBackBtn, swipeHomeBtn, swipeRecentsBtn, swipeCloseBtn])
+        let swipeBackBtn = makeButton("Swipe Back", symbol: "arrow.right", action: #selector(swipeBackGesture))
+        let swipeHomeBtn = makeButton("Swipe Home", symbol: "arrow.up", action: #selector(swipeHomeGesture))
+        let swipeRecentsBtn = makeButton("Hold Recents", symbol: "rectangle.stack", action: #selector(swipeRecentsGesture))
+        let swipeCloseBtn = makeButton("Close App", symbol: "xmark.circle", action: #selector(swipeCloseAppGesture))
+        let navGestureRow = makeLabeledRow("Gestures", views: [swipeBackBtn, swipeHomeBtn, swipeRecentsBtn, swipeCloseBtn])
 
-        let notifsBtn = makeButton("🔔 Notifications", action: #selector(openNotifications))
-        let panelBtn = makeButton("⚙ Quick Panel", action: #selector(openQuickPanel))
-        let answerBtn = makeButton("📞 Answer Call", action: #selector(acceptCall))
-        let declineBtn = makeButton("📵 Decline / End", action: #selector(declineCall))
-        let shadeRow = row([notifsBtn, panelBtn, answerBtn, declineBtn])
+        let notifsBtn = makeButton("Notifications", symbol: "bell.fill", action: #selector(openNotifications))
+        let panelBtn = makeButton("Quick Panel", symbol: "slider.horizontal.3", action: #selector(openQuickPanel))
+        let answerBtn = makeButton("Answer", symbol: "phone.fill", tint: .systemGreen, action: #selector(acceptCall))
+        let declineBtn = makeButton("Decline / End", symbol: "phone.down.fill", tint: .systemRed, action: #selector(declineCall))
+        let shadeRow = makeLabeledRow("Calls & UI", views: [notifsBtn, panelBtn, answerBtn, declineBtn])
 
-        let navHint = NSTextField(wrappingLabelWithString: "Drag Mac files onto mirror window to send · Two-finger click = Back · Option+H = Home · Option+S = Recents · Cmd+V = Paste")
+        let navHint = NSTextField(wrappingLabelWithString: "Drop Mac files onto mirror to send  ·  Two-finger click = Back  ·  ⌥H = Home  ·  ⌥S = Recents  ·  ⌘V = Paste")
         navHint.font = .systemFont(ofSize: 11)
-        navHint.textColor = .secondaryLabelColor
+        navHint.textColor = .tertiaryLabelColor
         navHint.maximumNumberOfLines = 2
 
-        let transferHeader = sectionHeader("DRAG & DROP FILES, CLIPBOARD & NOTIFICATIONS")
-        let phoneFilesBtn = makeButton("📂 Phone Files (Drag to Mac)", action: #selector(openPhoneFilesPanel))
-        sendFileButton = makeButton("Send file to phone…", action: #selector(sendFileToPhone))
-        let openReceived = makeButton("Open received folder", action: #selector(openReceivedFolder))
-        let transferRow = row([phoneFilesBtn, sendFileButton, openReceived])
+        let navCard = makeCard(
+            title: "Phone Navigation & Calls",
+            symbol: "hand.tap.fill",
+            tint: .systemIndigo,
+            content: [navButtonRow, navGestureRow, shadeRow, navHint]
+        )
 
-        pauseTransferButton = makeButton("⏸ Pause transfer", action: #selector(togglePauseMacTransfer))
+        // MARK: Card 3 — Files, Clipboard & Wi-Fi Bridge
+        let phoneFilesBtn = makeButton("Phone Files", symbol: "folder.fill", action: #selector(openPhoneFilesPanel))
+        phoneFilesBtn.toolTip = "Browse phone folders and drag files to your Mac"
+        sendFileButton = makeButton("Send File…", symbol: "paperplane.fill", action: #selector(sendFileToPhone))
+        let openReceived = makeButton("Received Folder", symbol: "tray.and.arrow.down.fill", action: #selector(openReceivedFolder))
+
+        pauseTransferButton = makeButton("Pause", symbol: "pause.fill", action: #selector(togglePauseMacTransfer))
         pauseTransferButton.isEnabled = false
-        stopTransferButton = makeButton("⏹ Stop transfer", action: #selector(stopMacTransfer))
+        stopTransferButton = makeButton("Stop", symbol: "stop.fill", tint: .systemRed, action: #selector(stopMacTransfer))
         stopTransferButton.isEnabled = false
-        let transferCtrlRow = row([pauseTransferButton, stopTransferButton])
+        let transferRow = row([phoneFilesBtn, sendFileButton, openReceived, makeSpacer(), pauseTransferButton, stopTransferButton])
 
-        sendClipboardButton = makeButton("Sync Mac clipboard", action: #selector(sendClipboardToPhone))
-        let pairQR = makeButton("Pair phone with QR", action: #selector(beginPairingQR))
-        unpairButton = makeButton("Unpair", action: #selector(unpairPhone))
-        let pairRow = row([sendClipboardButton, pairQR, unpairButton, autoClipboardCheckbox])
+        sendClipboardButton = makeButton("Sync Clipboard", symbol: "doc.on.clipboard", action: #selector(sendClipboardToPhone))
+        let pairQR = makeButton("Pair with QR", symbol: "qrcode.viewfinder", action: #selector(beginPairingQR))
+        unpairButton = makeButton("Unpair", symbol: "xmark.circle", action: #selector(unpairPhone))
+        autoClipboardCheckbox = NSButton(checkboxWithTitle: "Auto-sync Mac clipboard", target: self, action: #selector(autoClipboardChanged))
+        autoClipboardCheckbox.state = UserDefaults.standard.bool(forKey: "neardoc.autoClipboard") ? .on : .off
+        let pairRow = row([sendClipboardButton, pairQR, unpairButton, makeSpacer(), autoClipboardCheckbox])
 
-        [mirrorHeader, mirrorRow1, mirrorRow2, optionsRow,
-         navHeader, navButtonRow, navGestureRow, shadeRow, navHint,
-         transferHeader, transferRow, transferCtrlRow, pairRow].forEach {
-            controlsStack.addArrangedSubview($0)
-        }
-        controlsStack.setCustomSpacing(16, after: optionsRow)
-        controlsStack.setCustomSpacing(18, after: navHint)
+        let transferCard = makeCard(
+            title: "Files, Clipboard & Wi-Fi Bridge",
+            symbol: "arrow.left.arrow.right.circle.fill",
+            tint: .systemTeal,
+            content: [transferRow, makeDivider(), pairRow]
+        )
 
-        status = NSTextField(wrappingLabelWithString: "Ready. Start USB or Wi-Fi mirroring, or drop files onto the NearDoc Dock icon to send.")
-        status.maximumNumberOfLines = 4
-        status.font = .systemFont(ofSize: 13)
+        let cardsStack = NSStackView(views: [mirrorCard, navCard, transferCard])
+        cardsStack.orientation = .vertical
+        cardsStack.alignment = .width
+        cardsStack.spacing = 12
 
-        // Right column: QR code card
+        // MARK: Right Column — White-Backed QR Card (shown only while pairing)
         qrView = NSImageView()
         qrView.imageScaling = .scaleProportionallyUpOrDown
-        qrView.isHidden = true
+        qrView.translatesAutoresizingMaskIntoConstraints = false
+
+        let qrWhiteFrame = NSView()
+        qrWhiteFrame.wantsLayer = true
+        qrWhiteFrame.layer?.backgroundColor = NSColor.white.cgColor
+        qrWhiteFrame.layer?.cornerRadius = 12
+        qrWhiteFrame.translatesAutoresizingMaskIntoConstraints = false
+        qrWhiteFrame.addSubview(qrView)
+        NSLayoutConstraint.activate([
+            qrView.leadingAnchor.constraint(equalTo: qrWhiteFrame.leadingAnchor, constant: 10),
+            qrView.trailingAnchor.constraint(equalTo: qrWhiteFrame.trailingAnchor, constant: -10),
+            qrView.topAnchor.constraint(equalTo: qrWhiteFrame.topAnchor, constant: 10),
+            qrView.bottomAnchor.constraint(equalTo: qrWhiteFrame.bottomAnchor, constant: -10),
+            qrView.widthAnchor.constraint(equalToConstant: 176),
+            qrView.heightAnchor.constraint(equalToConstant: 176)
+        ])
 
         qrHint = NSTextField(wrappingLabelWithString: "Scan with NearDoc on your phone. Keep both devices on the same Wi-Fi.")
         qrHint.alignment = .center
-        qrHint.font = .systemFont(ofSize: 12)
+        qrHint.font = .systemFont(ofSize: 11.5)
         qrHint.textColor = .secondaryLabelColor
-        qrHint.maximumNumberOfLines = 3
-        qrHint.isHidden = true
+        qrHint.maximumNumberOfLines = 4
 
-        [logo, title, pairedBadge, phoneStatusLabel, subtitle, controlsStack, status, qrView, qrHint].forEach {
+        let qrDismissBtn = makeButton("Hide QR", symbol: "xmark", action: #selector(dismissQRCard))
+        qrDismissBtn.controlSize = .small
+
+        let qrInnerStack = NSStackView(views: [qrWhiteFrame, qrHint, qrDismissBtn])
+        qrInnerStack.orientation = .vertical
+        qrInnerStack.alignment = .centerX
+        qrInnerStack.spacing = 10
+
+        qrCard = makeCard(
+            title: "Scan to Pair",
+            symbol: "qrcode",
+            tint: .systemBlue,
+            content: [qrInnerStack]
+        )
+        qrCard.isHidden = true
+        qrCard.widthAnchor.constraint(equalToConstant: 228).isActive = true
+
+        let contentRow = NSStackView(views: [cardsStack, qrCard])
+        contentRow.orientation = .horizontal
+        contentRow.alignment = .top
+        contentRow.spacing = 14
+
+        // MARK: Recessed Bottom Status Bar
+        let statusStrip = CardView()
+        statusStrip.cornerRadius = 10
+        statusStrip.fillAlpha = 0.42
+        statusStrip.borderAlpha = 0.25
+        let statusIcon = makeSymbolView("info.circle.fill", size: 13, weight: .medium, color: .secondaryLabelColor)
+        status = NSTextField(wrappingLabelWithString: "Ready. Start Wi-Fi or USB mirroring, or drop files onto the NearDoc Dock icon.")
+        status.maximumNumberOfLines = 2
+        status.font = .systemFont(ofSize: 12.5)
+        status.textColor = .labelColor
+        let statusStack = NSStackView(views: [statusIcon, status])
+        statusStack.orientation = .horizontal
+        statusStack.alignment = .centerY
+        statusStack.spacing = 8
+        statusStack.translatesAutoresizingMaskIntoConstraints = false
+        statusStrip.addSubview(statusStack)
+        NSLayoutConstraint.activate([
+            statusStack.leadingAnchor.constraint(equalTo: statusStrip.leadingAnchor, constant: 12),
+            statusStack.trailingAnchor.constraint(equalTo: statusStrip.trailingAnchor, constant: -12),
+            statusStack.topAnchor.constraint(equalTo: statusStrip.topAnchor, constant: 9),
+            statusStack.bottomAnchor.constraint(equalTo: statusStrip.bottomAnchor, constant: -9)
+        ])
+
+        [headerBar, contentRow, statusStrip].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview($0)
         }
 
         NSLayoutConstraint.activate([
-            logo.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 28),
-            logo.topAnchor.constraint(equalTo: root.topAnchor, constant: 24),
-            logo.widthAnchor.constraint(equalToConstant: 54),
-            logo.heightAnchor.constraint(equalToConstant: 54),
+            headerBar.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+            headerBar.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
+            headerBar.topAnchor.constraint(equalTo: root.topAnchor, constant: 34),
 
-            title.leadingAnchor.constraint(equalTo: logo.trailingAnchor, constant: 14),
-            title.topAnchor.constraint(equalTo: logo.topAnchor, constant: 2),
+            contentRow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+            contentRow.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
+            contentRow.topAnchor.constraint(equalTo: headerBar.bottomAnchor, constant: 14),
 
-            phoneStatusLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -28),
-            phoneStatusLabel.centerYAnchor.constraint(equalTo: title.centerYAnchor),
-
-            pairedBadge.leadingAnchor.constraint(equalTo: title.leadingAnchor),
-            pairedBadge.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 2),
-
-            subtitle.leadingAnchor.constraint(equalTo: logo.leadingAnchor),
-            subtitle.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -28),
-            subtitle.topAnchor.constraint(equalTo: logo.bottomAnchor, constant: 12),
-
-            controlsStack.leadingAnchor.constraint(equalTo: logo.leadingAnchor),
-            controlsStack.topAnchor.constraint(equalTo: subtitle.bottomAnchor, constant: 18),
-            controlsStack.trailingAnchor.constraint(lessThanOrEqualTo: qrView.leadingAnchor, constant: -20),
-
-            qrView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -28),
-            qrView.topAnchor.constraint(equalTo: subtitle.bottomAnchor, constant: 22),
-            qrView.widthAnchor.constraint(equalToConstant: 200),
-            qrView.heightAnchor.constraint(equalToConstant: 200),
-
-            qrHint.leadingAnchor.constraint(equalTo: qrView.leadingAnchor),
-            qrHint.trailingAnchor.constraint(equalTo: qrView.trailingAnchor),
-            qrHint.topAnchor.constraint(equalTo: qrView.bottomAnchor, constant: 8),
-
-            status.leadingAnchor.constraint(equalTo: logo.leadingAnchor),
-            status.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -28),
-            status.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -22)
+            statusStrip.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+            statusStrip.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
+            statusStrip.topAnchor.constraint(greaterThanOrEqualTo: contentRow.bottomAnchor, constant: 12),
+            statusStrip.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -18)
         ])
         return root
     }
 
-    private func sectionHeader(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 11, weight: .semibold)
-        label.textColor = .secondaryLabelColor
-        return label
+    private func makeSymbolView(_ name: String, size: CGFloat, weight: NSFont.Weight, color: NSColor) -> NSImageView {
+        let view = NSImageView()
+        let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: weight)
+        view.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+        view.contentTintColor = color
+        view.setContentHuggingPriority(.required, for: .horizontal)
+        return view
     }
 
-    private func makeButton(_ title: String, action: Selector) -> NSButton {
+    private func makeCard(title: String, symbol: String, tint: NSColor, content: [NSView]) -> CardView {
+        let card = CardView()
+        let icon = makeSymbolView(symbol, size: 13, weight: .semibold, color: tint)
+        let headerLabel = NSTextField(labelWithString: title)
+        headerLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        headerLabel.textColor = .labelColor
+
+        let headerStack = NSStackView(views: [icon, headerLabel, makeSpacer()])
+        headerStack.orientation = .horizontal
+        headerStack.alignment = .centerY
+        headerStack.spacing = 7
+
+        let bodyStack = NSStackView(views: [headerStack] + content)
+        bodyStack.orientation = .vertical
+        bodyStack.alignment = .width
+        bodyStack.spacing = 10
+        bodyStack.setCustomSpacing(11, after: headerStack)
+        bodyStack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(bodyStack)
+
+        NSLayoutConstraint.activate([
+            bodyStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+            bodyStack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+            bodyStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 13),
+            bodyStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -13)
+        ])
+        return card
+    }
+
+    private func makeDivider() -> NSView {
+        let line = NSView()
+        line.wantsLayer = true
+        line.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.28).cgColor
+        line.translatesAutoresizingMaskIntoConstraints = false
+        line.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        return line
+    }
+
+    private func makeSpacer() -> NSView {
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return spacer
+    }
+
+    private func makeLabeledRow(_ label: String, views: [NSView]) -> NSStackView {
+        let caption = NSTextField(labelWithString: label)
+        caption.font = .systemFont(ofSize: 11, weight: .medium)
+        caption.textColor = .tertiaryLabelColor
+        caption.alignment = .right
+        caption.translatesAutoresizingMaskIntoConstraints = false
+        caption.widthAnchor.constraint(equalToConstant: 58).isActive = true
+
+        let stack = NSStackView(views: [caption] + views + [makeSpacer()])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 8
+        return stack
+    }
+
+    private func makeButton(_ title: String, symbol: String? = nil, tint: NSColor? = nil, accent: Bool = false, action: Selector) -> NSButton {
         let btn = NSButton(title: title, target: self, action: action)
         btn.bezelStyle = .rounded
+        if let symbol {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+            btn.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?.withSymbolConfiguration(cfg)
+            btn.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+            btn.imageHugsTitle = true
+        }
+        if accent {
+            btn.bezelColor = .controlAccentColor
+        } else if let tint {
+            btn.contentTintColor = tint
+        }
         return btn
     }
 
     private func row(_ views: [NSView]) -> NSStackView {
         let stack = NSStackView(views: views)
         stack.orientation = .horizontal
+        stack.alignment = .centerY
         stack.spacing = 8
         return stack
+    }
+
+    private func updatePauseButton(paused: Bool) {
+        pauseTransferButton.title = paused ? "Resume" : "Pause"
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        pauseTransferButton.image = NSImage(systemSymbolName: paused ? "play.fill" : "pause.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }
+
+    private func updateFloatingAudioButton() {
+        guard let btn = navAudioButton else { return }
+        let on = (audioForwardCheckbox?.state == .on)
+        btn.title = on ? "Audio" : "Muted"
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        btn.image = NSImage(systemSymbolName: on ? "speaker.wave.2.fill" : "speaker.slash.fill", accessibilityDescription: btn.title)?.withSymbolConfiguration(cfg)
+        btn.contentTintColor = on ? nil : .secondaryLabelColor
+    }
+
+    private func setQRVisible(_ visible: Bool, image: NSImage? = nil, hint: String? = nil) {
+        if let image { qrView.image = image } else if !visible { qrView.image = nil }
+        if let hint { qrHint.stringValue = hint }
+        let wasHidden = qrCard.isHidden
+        qrCard.isHidden = !visible
+        if wasHidden == visible, let win = window {
+            var frame = win.frame
+            let targetWidth = visible ? qrExpandedWindowWidth : defaultWindowWidth
+            if abs(frame.size.width - targetWidth) > 1 {
+                frame.size.width = targetWidth
+                win.setFrame(frame, display: true, animate: true)
+            }
+        }
+    }
+
+    @objc private func dismissQRCard() {
+        wirelessQrPairer?.stop(clearQR: false)
+        setQRVisible(false)
     }
 
     private func refreshPairedUI(paired: Bool, deviceName: String) {
@@ -437,11 +721,15 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         unpairButton.isEnabled = paired
         if paired {
             let label = deviceName.isEmpty ? "Android Phone" : deviceName
-            pairedBadge.stringValue = "Paired over Wi-Fi with \(label)"
+            pairedBadge.stringValue = "Wi-Fi Paired · \(label)"
             pairedBadge.textColor = .systemGreen
+            pairedDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+            pairedPill.pillTint = .systemGreen
         } else {
-            pairedBadge.stringValue = "Not paired over Wi-Fi (ADB transfer still available)"
+            pairedBadge.stringValue = "ADB Ready · Not Paired"
             pairedBadge.textColor = .secondaryLabelColor
+            pairedDot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
+            pairedPill.pillTint = .secondaryLabelColor
         }
     }
 
@@ -575,11 +863,11 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     // MARK: - QR Pairing, Files & Clipboard
 
     @objc private func beginPairingQR() {
-        qrView.image = nil
-        qrView.isHidden = false
+        setQRVisible(true, image: nil, hint: "Starting private pairing listener…")
         status.stringValue = "Starting a private pairing listener…"
         do { try pairingHost.beginPairing() }
         catch {
+            setQRVisible(false)
             status.stringValue = "Could not start QR pairing: \(error.localizedDescription)"
             record("QR pairing failed: \(error.localizedDescription)")
         }
@@ -593,12 +881,12 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         if let proc = activePushProcess, proc.isRunning {
             pushPaused.toggle()
             kill(proc.processIdentifier, pushPaused ? SIGSTOP : SIGCONT)
-            pauseTransferButton.title = pushPaused ? "▶ Resume transfer" : "⏸ Pause transfer"
-            status.stringValue = pushPaused ? "USB file transfer paused. Click Resume transfer to continue." : "Resuming USB file transfer…"
+            updatePauseButton(paused: pushPaused)
+            status.stringValue = pushPaused ? "File transfer paused. Click Resume to continue." : "Resuming file transfer…"
             return
         }
         let paused = pairingHost.togglePauseTransfer()
-        pauseTransferButton.title = paused ? "▶ Resume transfer" : "⏸ Pause transfer"
+        updatePauseButton(paused: paused)
     }
 
     @objc private func stopMacTransfer() {
@@ -609,7 +897,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         }
         pushPaused = false
         pairingHost.stopActiveTransfer()
-        pauseTransferButton.title = "⏸ Pause transfer"
+        updatePauseButton(paused: false)
         pauseTransferButton.isEnabled = false
         stopTransferButton.isEnabled = false
         status.stringValue = "File transfer stopped."
@@ -657,7 +945,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         if let serial = activeAdbSerial() {
             pushCancelled = false
             pushPaused = false
-            pauseTransferButton.title = "⏸ Pause transfer"
+            updatePauseButton(paused: false)
             pauseTransferButton.isEnabled = true
             stopTransferButton.isEnabled = true
             status.stringValue = "Sending \(urls.count) file(s) to phone Downloads/NearDoc…"
@@ -681,7 +969,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                     }
                     let summary = sentNames.joined(separator: ", ")
                     DispatchQueue.main.async {
-                        self.pauseTransferButton.title = "⏸ Pause transfer"
+                        self.updatePauseButton(paused: false)
                         self.pauseTransferButton.isEnabled = false
                         self.stopTransferButton.isEnabled = false
                         if !self.pushCancelled {
@@ -691,7 +979,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                     }
                 } catch {
                     DispatchQueue.main.async {
-                        self.pauseTransferButton.title = "⏸ Pause transfer"
+                        self.updatePauseButton(paused: false)
                         self.pauseTransferButton.isEnabled = false
                         self.stopTransferButton.isEnabled = false
                         self.status.stringValue = self.pushCancelled ? "File transfer stopped." : "File transfer failed: \(error.localizedDescription)"
@@ -760,7 +1048,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     @objc private func audioForwardCheckboxChanged() {
         let forwardAudio = (audioForwardCheckbox.state == .on)
         UserDefaults.standard.set(forwardAudio, forKey: "neardoc.forwardAudio")
-        navAudioButton?.title = forwardAudio ? "🔊 Audio" : "🔇 Muted"
+        updateFloatingAudioButton()
         if process?.isRunning == true, let mode = lastMirrorMode {
             status.stringValue = forwardAudio ? "Routing phone audio to Mac speakers…" : "Switching audio back to phone…"
             if mode == "wifi" { connectWiFi() } else { connectUSB() }
@@ -880,6 +1168,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             guard let serial = self.activeAdbSerial() else {
                 DispatchQueue.main.async {
                     self.phoneStatusLabel?.stringValue = ""
+                    self.phoneStatusPill?.isHidden = true
                     let pairedText = self.pairingHost.isPaired ? "Paired (\(self.pairingHost.pairedDeviceName))" : "Not connected"
                     self.menuStatusLine?.title = "NearDoc · \(pairedText)"
                 }
@@ -913,6 +1202,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             let summary = parts.joined(separator: " · ")
             DispatchQueue.main.async {
                 self.phoneStatusLabel?.stringValue = summary
+                self.phoneStatusPill?.isHidden = summary.isEmpty
                 self.menuStatusLine?.title = "Phone: \(summary)"
             }
         }
@@ -1144,15 +1434,13 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                 DispatchQueue.main.async {
                     guard let self else { return }
                     if let payload {
-                        self.qrView.image = self.makeQRCode(payload)
-                        self.qrView.isHidden = false
-                        self.qrHint.stringValue = "Scan in Android Settings → Developer options → Wireless debugging → Pair device with QR code."
-                        self.qrHint.isHidden = false
+                        self.setQRVisible(
+                            true,
+                            image: self.makeQRCode(payload),
+                            hint: "Scan in Android Settings → Developer options → Wireless debugging → Pair device with QR code."
+                        )
                     } else {
-                        self.qrView.image = nil
-                        self.qrView.isHidden = true
-                        self.qrHint.stringValue = "Scan with NearDoc on your phone. Keep both devices on the same Wi-Fi."
-                        self.qrHint.isHidden = true
+                        self.setQRVisible(false)
                     }
                 }
             }
@@ -1410,7 +1698,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     private func showFloatingNav() {
         if navPanel == nil {
             let panel = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 1030, height: 48),
+                contentRect: NSRect(x: 0, y: 0, width: 960, height: 46),
                 styleMask: [.titled, .closable, .miniaturizable, .utilityWindow, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
@@ -1422,22 +1710,32 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
             panel.isMovableByWindowBackground = true
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-            let toggle = makeButton("−", action: #selector(toggleFloatingNavSize))
-            let audioBtn = makeButton(audioForwardCheckbox?.state == .on ? "🔊 Audio" : "🔇 Muted", action: #selector(toggleFloatingAudio))
+            let hud = NSVisualEffectView()
+            hud.material = .hudWindow
+            hud.blendingMode = .behindWindow
+            hud.state = .active
+
+            let toggle = makeButton("", symbol: "minus", action: #selector(toggleFloatingNavSize))
+            toggle.toolTip = "Collapse Phone Controls"
+            let audioBtn = makeButton("Audio", symbol: "speaker.wave.2.fill", action: #selector(toggleFloatingAudio))
             navAudioButton = audioBtn
+            let shotBtn = makeButton("", symbol: "camera.viewfinder", action: #selector(takePhoneScreenshot))
+            shotBtn.toolTip = "Take Phone Screenshot"
+            let powerBtn = makeButton("", symbol: "power", action: #selector(sendPowerKey))
+            powerBtn.toolTip = "Wake / Sleep Phone"
             let actions: [NSButton] = [
-                makeButton("◀ Back", action: #selector(sendBackKey)),
-                makeButton("● Home", action: #selector(sendHomeKey)),
-                makeButton("▢ Recents", action: #selector(sendRecentsKey)),
-                makeButton("✕ Close", action: #selector(swipeCloseAppGesture)),
-                makeButton("🔔 Notifs", action: #selector(openNotifications)),
-                makeButton("⚙ Panel", action: #selector(openQuickPanel)),
-                makeButton("📂 Files", action: #selector(openPhoneFilesPanel)),
-                makeButton("📸", action: #selector(takePhoneScreenshot)),
+                makeButton("Back", symbol: "chevron.left", action: #selector(sendBackKey)),
+                makeButton("Home", symbol: "circle", action: #selector(sendHomeKey)),
+                makeButton("Recents", symbol: "square.on.square", action: #selector(sendRecentsKey)),
+                makeButton("Close", symbol: "xmark", action: #selector(swipeCloseAppGesture)),
+                makeButton("Notifs", symbol: "bell.fill", action: #selector(openNotifications)),
+                makeButton("Panel", symbol: "slider.horizontal.3", action: #selector(openQuickPanel)),
+                makeButton("Files", symbol: "folder.fill", action: #selector(openPhoneFilesPanel)),
+                shotBtn,
                 audioBtn,
-                makeButton("📞 Answer", action: #selector(acceptCall)),
-                makeButton("📵 Decline", action: #selector(declineCall)),
-                makeButton("⏻", action: #selector(sendPowerKey))
+                makeButton("Answer", symbol: "phone.fill", tint: .systemGreen, action: #selector(acceptCall)),
+                makeButton("Decline", symbol: "phone.down.fill", tint: .systemRed, action: #selector(declineCall)),
+                powerBtn
             ]
             navToggleButton = toggle
             navActionButtons = actions
@@ -1445,18 +1743,31 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
 
             let stack = NSStackView(views: [toggle] + actions)
             stack.orientation = .horizontal
+            stack.alignment = .centerY
             stack.spacing = 6
             stack.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
-            panel.contentView = stack
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            hud.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: hud.leadingAnchor),
+                stack.trailingAnchor.constraint(equalTo: hud.trailingAnchor),
+                stack.topAnchor.constraint(equalTo: hud.topAnchor),
+                stack.bottomAnchor.constraint(equalTo: hud.bottomAnchor)
+            ])
+            navStack = stack
+            panel.contentView = hud
+            updateFloatingAudioButton()
+            let fit = stack.fittingSize
+            panel.setContentSize(NSSize(width: max(fit.width, 820), height: max(fit.height, 44)))
 
             if let screen = NSScreen.main?.visibleFrame {
-                let x = screen.midX - 515
+                let x = screen.midX - panel.frame.width / 2
                 let y = screen.minY + 48
                 panel.setFrameOrigin(NSPoint(x: x, y: y))
             }
             navPanel = panel
         }
-        navAudioButton?.title = (audioForwardCheckbox?.state == .on) ? "🔊 Audio" : "🔇 Muted"
+        updateFloatingAudioButton()
         navPanel?.deminiaturize(nil)
         navPanel?.orderFront(nil)
     }
@@ -1465,9 +1776,20 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         guard let panel = navPanel else { return }
         navCollapsed.toggle()
         navActionButtons.forEach { $0.isHidden = navCollapsed }
-        navToggleButton?.title = navCollapsed ? "+ Controls" : "−"
+        let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        if navCollapsed {
+            navToggleButton?.title = "Controls"
+            navToggleButton?.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Expand")?.withSymbolConfiguration(cfg)
+            navToggleButton?.imagePosition = .imageLeading
+        } else {
+            navToggleButton?.title = ""
+            navToggleButton?.image = NSImage(systemSymbolName: "minus", accessibilityDescription: "Collapse")?.withSymbolConfiguration(cfg)
+            navToggleButton?.imagePosition = .imageOnly
+        }
+        navStack?.layoutSubtreeIfNeeded()
+        let targetWidth = navCollapsed ? 124 : max(navStack?.fittingSize.width ?? 960, 820)
         var frame = panel.frame
-        frame.size.width = navCollapsed ? 128 : 1030
+        frame.size.width = targetWidth
         panel.setFrame(frame, display: true, animate: true)
     }
 
