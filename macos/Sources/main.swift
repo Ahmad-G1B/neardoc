@@ -449,7 +449,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         let declineBtn = makeButton("Decline / End", symbol: "phone.down.fill", tint: .systemRed, action: #selector(declineCall))
         let shadeRow = makeLabeledRow("Calls & UI", views: [notifsBtn, panelBtn, answerBtn, declineBtn])
 
-        let navHint = NSTextField(wrappingLabelWithString: "Drop Mac files onto mirror to send  ·  Two-finger click = Back  ·  ⌥H = Home  ·  ⌥S = Recents  ·  ⌘V = Paste")
+        let navHint = NSTextField(wrappingLabelWithString: "Drop Mac files onto mirror to send  ·  Two-finger click = Back  ·  ⌥H = Home  ·  ⌥S = Recents  ·  ⌥O = Screen Off  ·  ⌘V = Paste")
         navHint.font = .systemFont(ofSize: 11)
         navHint.textColor = .tertiaryLabelColor
         navHint.maximumNumberOfLines = 2
@@ -1135,6 +1135,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         var flags = ["--stay-awake", "--push-target=/sdcard/Download/NearDoc/"]
         if screenOffCheckbox?.state == .on {
             flags.append("--turn-screen-off")
+            flags.append("--no-power-on")
         }
         return flags
     }
@@ -1568,17 +1569,36 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         return nil
     }
 
-    @objc private func connectWiFi() {
-        if let process, process.isRunning {
-            process.terminationHandler = nil
-            process.terminate()
-            self.process = nil
+    private func terminateProcessAndWait(_ proc: Process?) {
+        guard let proc, proc.isRunning else { return }
+        proc.terminationHandler = nil
+        // Send SIGINT so scrcpy-server exits cleanly and releases display power control before restarting.
+        kill(proc.processIdentifier, SIGINT)
+        let deadline = Date().addingTimeInterval(0.9)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
         }
+        if proc.isRunning {
+            proc.terminate()
+            let termDeadline = Date().addingTimeInterval(0.3)
+            while proc.isRunning && Date() < termDeadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+    }
+
+    @objc private func connectWiFi() {
+        let oldProcess = self.process
+        oldProcess?.terminationHandler = nil
+        self.process = nil
+        self.mirrorApplication = nil
+        let keepScreenOff = (self.screenOffCheckbox?.state == .on)
         let savedKey = "neardoc.wifi.endpoint"
         status.stringValue = "Connecting to your Android phone over Wi-Fi…"
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+            self.terminateProcessAndWait(oldProcess)
             do {
                 let listed = try self.run(ToolLocator.adbPath(), ["devices"])
                 let deviceRows = listed.components(separatedBy: .newlines)
@@ -1642,8 +1662,10 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
 
                 guard let endpoint = resolvedEndpoint else { return }
                 UserDefaults.standard.set(endpoint, forKey: savedKey)
-                // Wake phone display cleanly before starting Wi-Fi mirroring if it was asleep.
-                _ = try? self.run(ToolLocator.adbPath(), ["-s", endpoint, "shell", "input", "keyevent", "224"])
+                // Only wake the phone display when Keep phone screen off is disabled.
+                if !keepScreenOff {
+                    _ = try? self.run(ToolLocator.adbPath(), ["-s", endpoint, "shell", "input", "keyevent", "224"])
+                }
 
                 DispatchQueue.main.async {
                     self.lastMirrorMode = "wifi"
@@ -1692,26 +1714,46 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     }
 
     @objc private func connectUSB() {
-        if let process, process.isRunning { process.terminationHandler = nil; process.terminate(); self.process = nil }
+        let oldProcess = self.process
+        oldProcess?.terminationHandler = nil
+        self.process = nil
+        self.mirrorApplication = nil
+        let keepScreenOff = (self.screenOffCheckbox?.state == .on)
         let adb = ToolLocator.adbPath()
         guard FileManager.default.isExecutableFile(atPath: adb) else {
             status.stringValue = "ADB was not found on this Mac."; record("adb missing"); return
         }
-        do {
-            let devices = try run(adb, ["devices"])
-            guard let usbRow = devices.components(separatedBy: .newlines).first(where: { $0.contains("\tdevice") && !$0.contains(":") }),
-                  let usbSerial = usbRow.split(whereSeparator: \.isWhitespace).first.map(String.init) else {
-                status.stringValue = "No authorized USB phone found. Unlock it, connect USB, and approve USB debugging."; record("No authorized USB device"); return
+        status.stringValue = "Connecting to your Android phone over USB…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.terminateProcessAndWait(oldProcess)
+            do {
+                let devices = try self.run(adb, ["devices"])
+                guard let usbRow = devices.components(separatedBy: .newlines).first(where: { $0.contains("\tdevice") && !$0.contains(":") }),
+                      let usbSerial = usbRow.split(whereSeparator: \.isWhitespace).first.map(String.init) else {
+                    DispatchQueue.main.async {
+                        self.status.stringValue = "No authorized USB phone found. Unlock it, connect USB, and approve USB debugging."
+                        self.record("No authorized USB device")
+                    }
+                    return
+                }
+                if !keepScreenOff {
+                    _ = try? self.run(adb, ["-s", usbSerial, "shell", "input", "keyevent", "224"])
+                }
+                DispatchQueue.main.async {
+                    self.lastMirrorMode = "usb"
+                    self.launchScrcpy(
+                        ["-s", usbSerial] + self.mirrorVideoFlags(isWifi: false) + ["--mouse=sdk", "--keyboard=sdk"] + self.mirrorAudioFlags(isWifi: false, serial: usbSerial) + self.mirrorConvenienceFlags(),
+                        statusText: "USB mirror opened. Drag Mac files onto the mirror window, or open Phone Files to drag out.",
+                        endLabel: "Mirroring ended"
+                    )
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.status.stringValue = "Could not start mirroring: \(error.localizedDescription)"
+                    self.record("Launch error: \(error.localizedDescription)")
+                }
             }
-            lastMirrorMode = "usb"
-            launchScrcpy(
-                ["-s", usbSerial] + mirrorVideoFlags(isWifi: false) + ["--mouse=sdk", "--keyboard=sdk"] + mirrorAudioFlags(isWifi: false, serial: usbSerial) + mirrorConvenienceFlags(),
-                statusText: "USB mirror opened. Drag Mac files onto the mirror window, or open Phone Files to drag out.",
-                endLabel: "Mirroring ended"
-            )
-        } catch {
-            status.stringValue = "Could not start mirroring: \(error.localizedDescription)"
-            record("Launch error: \(error.localizedDescription)")
         }
     }
 
@@ -1825,13 +1867,16 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     @objc private func stopMirror() {
         let serialToWake = lastMirrorSerial
         let shouldWake = (screenOffCheckbox?.state == .on)
-        process?.terminationHandler = nil
-        process?.terminate()
+        let oldProcess = process
+        oldProcess?.terminationHandler = nil
         process = nil
         mirrorApplication = nil
         hideFloatingNav()
-        if shouldWake {
-            wakePhoneScreenIfNeeded(serial: serialToWake)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.terminateProcessAndWait(oldProcess)
+            if shouldWake {
+                self?.wakePhoneScreenIfNeeded(serial: serialToWake)
+            }
         }
         status.stringValue = "Mirroring stopped."
         record("Mirror stopped by user")
