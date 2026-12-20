@@ -78,6 +78,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     private var cameraFacingPopup: NSPopUpButton!
     private var lastMirrorMode: String?
     private var lastMirrorSerial: String?
+    private var mirrorSessionToken: Int = 0
     private var navPanel: NSPanel?
     private var navStack: NSStackView?
     private var navActionButtons: [NSButton] = []
@@ -1310,26 +1311,41 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     }
 
     @objc private func cameraPreview() {
-        if let process, process.isRunning {
-            process.terminationHandler = nil
-            process.terminate()
-            self.process = nil
-        }
-        guard let serial = activeAdbSerial() else {
-            status.stringValue = "No USB or Wi-Fi ADB phone connected for camera preview."
-            return
-        }
-        if deviceAndroidSdk(serial: serial) < 31 {
-            status.stringValue = "Phone camera preview requires Android 12 or newer."
-            return
-        }
+        mirrorSessionToken += 1
+        let token = mirrorSessionToken
+        let oldProcess = self.process
+        oldProcess?.terminationHandler = nil
+        self.process = nil
+        self.mirrorApplication = nil
         let facing = (cameraFacingPopup?.indexOfSelectedItem == 1) ? "back" : "front"
-        // Camera mode works over USB or Wi-Fi, uses --camera-size (not --max-size), and must NOT pass control flags.
-        launchScrcpy(
-            ["-s", serial, "--video-source=camera", "--camera-facing=\(facing)", "--camera-size=1280x720", "--no-audio"],
-            statusText: "Showing \(facing) phone camera preview from \(serial).",
-            endLabel: "Camera preview ended"
-        )
+        status.stringValue = "Opening \(facing) phone camera preview…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.stopAllMirrorSessionsAndWait(oldProcess)
+            guard let serial = self.activeAdbSerial() else {
+                DispatchQueue.main.async {
+                    guard token == self.mirrorSessionToken else { return }
+                    self.status.stringValue = "No USB or Wi-Fi ADB phone connected for camera preview."
+                }
+                return
+            }
+            if self.deviceAndroidSdk(serial: serial) < 31 {
+                DispatchQueue.main.async {
+                    guard token == self.mirrorSessionToken else { return }
+                    self.status.stringValue = "Phone camera preview requires Android 12 or newer."
+                }
+                return
+            }
+            DispatchQueue.main.async {
+                guard token == self.mirrorSessionToken else { return }
+                // Camera mode works over USB or Wi-Fi, uses --camera-size (not --max-size), and must NOT pass control flags.
+                self.launchScrcpy(
+                    ["-s", serial, "--video-source=camera", "--camera-facing=\(facing)", "--camera-size=1280x720", "--no-audio"],
+                    statusText: "Showing \(facing) phone camera preview from \(serial).",
+                    endLabel: "Camera preview ended"
+                )
+            }
+        }
     }
 
     private func wakePhoneScreenIfNeeded(serial: String?) {
@@ -1405,15 +1421,16 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                 self?.wakePhoneScreenIfNeeded(serial: sessionSerial)
             }
             DispatchQueue.main.async {
-                self?.process = nil
-                self?.mirrorApplication = nil
-                self?.hideFloatingNav()
+                guard let self, self.process === p else { return }
+                self.process = nil
+                self.mirrorApplication = nil
+                self.hideFloatingNav()
                 if p.terminationStatus != 0, let errorLine {
-                    self?.status.stringValue = "\(endLabel) (\(p.terminationStatus)): \(errorLine)"
+                    self.status.stringValue = "\(endLabel) (\(p.terminationStatus)): \(errorLine)"
                 } else {
-                    self?.status.stringValue = "\(endLabel) (\(p.terminationStatus))."
+                    self.status.stringValue = "\(endLabel) (\(p.terminationStatus))."
                 }
-                self?.record("scrcpy exited (\(p.terminationStatus)): \(errorLine ?? "no output")")
+                self.record("scrcpy exited (\(p.terminationStatus)): \(errorLine ?? "no output")")
             }
         }
 
@@ -1587,7 +1604,24 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         }
     }
 
+    /// Stops the tracked scrcpy process and sweeps any stray scrcpy instances so switching
+    /// between Wi-Fi and USB never leaves duplicate mirror sessions running.
+    private func stopAllMirrorSessionsAndWait(_ proc: Process?) {
+        terminateProcessAndWait(proc)
+        _ = try? run("/usr/bin/pkill", ["-INT", "-x", "scrcpy"])
+        let deadline = Date().addingTimeInterval(0.8)
+        while Date() < deadline {
+            if (try? run("/usr/bin/pgrep", ["-x", "scrcpy"])) == nil {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        _ = try? run("/usr/bin/pkill", ["-KILL", "-x", "scrcpy"])
+    }
+
     @objc private func connectWiFi() {
+        mirrorSessionToken += 1
+        let token = mirrorSessionToken
         let oldProcess = self.process
         oldProcess?.terminationHandler = nil
         self.process = nil
@@ -1598,7 +1632,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            self.terminateProcessAndWait(oldProcess)
+            self.stopAllMirrorSessionsAndWait(oldProcess)
             do {
                 let listed = try self.run(ToolLocator.adbPath(), ["devices"])
                 let deviceRows = listed.components(separatedBy: .newlines)
@@ -1668,6 +1702,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                 }
 
                 DispatchQueue.main.async {
+                    guard token == self.mirrorSessionToken else { return }
                     self.lastMirrorMode = "wifi"
                     self.launchScrcpy(
                         ["-s", endpoint] + self.mirrorVideoFlags(isWifi: true) + ["--mouse=sdk", "--keyboard=sdk"] + self.mirrorAudioFlags(isWifi: true, serial: endpoint) + self.mirrorConvenienceFlags(),
@@ -1714,6 +1749,9 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     }
 
     @objc private func connectUSB() {
+        mirrorSessionToken += 1
+        let token = mirrorSessionToken
+        wirelessQrPairer?.stop(clearQR: true)
         let oldProcess = self.process
         oldProcess?.terminationHandler = nil
         self.process = nil
@@ -1723,15 +1761,16 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         guard FileManager.default.isExecutableFile(atPath: adb) else {
             status.stringValue = "ADB was not found on this Mac."; record("adb missing"); return
         }
-        status.stringValue = "Connecting to your Android phone over USB…"
+        status.stringValue = "Switching to USB mirroring…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            self.terminateProcessAndWait(oldProcess)
+            self.stopAllMirrorSessionsAndWait(oldProcess)
             do {
                 let devices = try self.run(adb, ["devices"])
                 guard let usbRow = devices.components(separatedBy: .newlines).first(where: { $0.contains("\tdevice") && !$0.contains(":") }),
                       let usbSerial = usbRow.split(whereSeparator: \.isWhitespace).first.map(String.init) else {
                     DispatchQueue.main.async {
+                        guard token == self.mirrorSessionToken else { return }
                         self.status.stringValue = "No authorized USB phone found. Unlock it, connect USB, and approve USB debugging."
                         self.record("No authorized USB device")
                     }
@@ -1741,6 +1780,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                     _ = try? self.run(adb, ["-s", usbSerial, "shell", "input", "keyevent", "224"])
                 }
                 DispatchQueue.main.async {
+                    guard token == self.mirrorSessionToken else { return }
                     self.lastMirrorMode = "usb"
                     self.launchScrcpy(
                         ["-s", usbSerial] + self.mirrorVideoFlags(isWifi: false) + ["--mouse=sdk", "--keyboard=sdk"] + self.mirrorAudioFlags(isWifi: false, serial: usbSerial) + self.mirrorConvenienceFlags(),
@@ -1865,6 +1905,8 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
     }
 
     @objc private func stopMirror() {
+        mirrorSessionToken += 1
+        wirelessQrPairer?.stop(clearQR: false)
         let serialToWake = lastMirrorSerial
         let shouldWake = (screenOffCheckbox?.state == .on)
         let oldProcess = process
@@ -1873,7 +1915,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         mirrorApplication = nil
         hideFloatingNav()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.terminateProcessAndWait(oldProcess)
+            self?.stopAllMirrorSessionsAndWait(oldProcess)
             if shouldWake {
                 self?.wakePhoneScreenIfNeeded(serial: serialToWake)
             }
