@@ -1105,8 +1105,22 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         }
     }
 
-    private func mirrorAudioFlags(isWifi: Bool) -> [String] {
+    private func deviceAndroidSdk(serial: String?) -> Int {
+        var args: [String] = []
+        if let serial, !serial.isEmpty { args += ["-s", serial] }
+        args += ["shell", "getprop", "ro.build.version.sdk"]
+        guard let out = try? run(ToolLocator.adbPath(), args), let sdk = Int(out.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return 34 // Assume modern Android if property cannot be queried
+        }
+        return sdk
+    }
+
+    private func mirrorAudioFlags(isWifi: Bool, serial: String? = nil) -> [String] {
         guard audioForwardCheckbox?.state == .on else {
+            return ["--no-audio"]
+        }
+        // scrcpy audio forwarding requires Android 11+ (API 30); gracefully disable on Android 10 and older.
+        if deviceAndroidSdk(serial: serial) < 30 {
             return ["--no-audio"]
         }
         if isWifi {
@@ -1302,6 +1316,10 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         }
         guard let serial = activeAdbSerial() else {
             status.stringValue = "No USB or Wi-Fi ADB phone connected for camera preview."
+            return
+        }
+        if deviceAndroidSdk(serial: serial) < 31 {
+            status.stringValue = "Phone camera preview requires Android 12 or newer."
             return
         }
         let facing = (cameraFacingPopup?.indexOfSelectedItem == 1) ? "back" : "front"
@@ -1630,7 +1648,7 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
                 DispatchQueue.main.async {
                     self.lastMirrorMode = "wifi"
                     self.launchScrcpy(
-                        ["-s", endpoint] + self.mirrorVideoFlags(isWifi: true) + ["--mouse=sdk", "--keyboard=sdk"] + self.mirrorAudioFlags(isWifi: true) + self.mirrorConvenienceFlags(),
+                        ["-s", endpoint] + self.mirrorVideoFlags(isWifi: true) + ["--mouse=sdk", "--keyboard=sdk"] + self.mirrorAudioFlags(isWifi: true, serial: endpoint) + self.mirrorConvenienceFlags(),
                         statusText: "Wi-Fi mirror opened at \(endpoint). Drag Mac files onto the mirror window, or open Phone Files to drag out.",
                         endLabel: "Wi-Fi mirroring ended"
                     )
@@ -1681,12 +1699,13 @@ final class NearDocApp: NSObject, NSApplicationDelegate, UNUserNotificationCente
         }
         do {
             let devices = try run(adb, ["devices"])
-            guard devices.components(separatedBy: .newlines).contains(where: { $0.contains("\tdevice") && !$0.contains(":") }) else {
+            guard let usbRow = devices.components(separatedBy: .newlines).first(where: { $0.contains("\tdevice") && !$0.contains(":") }),
+                  let usbSerial = usbRow.split(whereSeparator: \.isWhitespace).first.map(String.init) else {
                 status.stringValue = "No authorized USB phone found. Unlock it, connect USB, and approve USB debugging."; record("No authorized USB device"); return
             }
             lastMirrorMode = "usb"
             launchScrcpy(
-                ["--select-usb"] + mirrorVideoFlags(isWifi: false) + ["--mouse=sdk", "--keyboard=sdk"] + mirrorAudioFlags(isWifi: false) + mirrorConvenienceFlags(),
+                ["-s", usbSerial] + mirrorVideoFlags(isWifi: false) + ["--mouse=sdk", "--keyboard=sdk"] + mirrorAudioFlags(isWifi: false, serial: usbSerial) + mirrorConvenienceFlags(),
                 statusText: "USB mirror opened. Drag Mac files onto the mirror window, or open Phone Files to drag out.",
                 endLabel: "Mirroring ended"
             )

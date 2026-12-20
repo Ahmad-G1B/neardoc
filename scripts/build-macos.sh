@@ -33,9 +33,9 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.1.0</string>
+	<string>1.2.0</string>
 	<key>CFBundleVersion</key>
-	<string>1.1.0</string>
+	<string>1.2.0</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -67,17 +67,32 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
-echo "Compiling NearDoc.app..."
-swiftc \
-  -module-cache-path "$ROOT/build/module-cache" \
-  -parse-as-library \
-  -framework AppKit -framework CoreImage -framework Network -framework CryptoKit -framework Security -framework UserNotifications -framework UniformTypeIdentifiers \
-  "$ROOT/macos/Sources/ToolLocator.swift" \
-  "$ROOT/macos/Sources/PairingHost.swift" \
-  "$ROOT/macos/Sources/PhoneFilesPanel.swift" \
-  "$ROOT/macos/Sources/WirelessQrPairer.swift" \
-  "$ROOT/macos/Sources/main.swift" \
-  -o "$APP/Contents/MacOS/NearDoc"
+mkdir -p "$ROOT/build/module-cache/arm64" "$ROOT/build/module-cache/x86_64"
+SOURCES=(
+  "$ROOT/macos/Sources/ToolLocator.swift"
+  "$ROOT/macos/Sources/PairingHost.swift"
+  "$ROOT/macos/Sources/PhoneFilesPanel.swift"
+  "$ROOT/macos/Sources/WirelessQrPairer.swift"
+  "$ROOT/macos/Sources/main.swift"
+)
+FRAMEWORKS=(
+  -framework AppKit -framework CoreImage -framework Network -framework CryptoKit
+  -framework Security -framework UserNotifications -framework UniformTypeIdentifiers
+)
+
+echo "Compiling NearDoc.app (Universal: arm64 + x86_64)..."
+swiftc -target arm64-apple-macos12.3 \
+  -module-cache-path "$ROOT/build/module-cache/arm64" \
+  -parse-as-library "${FRAMEWORKS[@]}" "${SOURCES[@]}" \
+  -o "$ROOT/build/NearDoc-arm64"
+
+swiftc -target x86_64-apple-macos14.0 \
+  -module-cache-path "$ROOT/build/module-cache/x86_64" \
+  -parse-as-library "${FRAMEWORKS[@]}" "${SOURCES[@]}" \
+  -o "$ROOT/build/NearDoc-x86_64"
+
+lipo -create "$ROOT/build/NearDoc-arm64" "$ROOT/build/NearDoc-x86_64" -output "$APP/Contents/MacOS/NearDoc"
+rm -f "$ROOT/build/NearDoc-arm64" "$ROOT/build/NearDoc-x86_64"
 
 SIGN_ID="${NEARDOC_CODESIGN_ID:-}"
 if [ -z "$SIGN_ID" ]; then

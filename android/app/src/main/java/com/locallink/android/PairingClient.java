@@ -456,47 +456,69 @@ final class PairingClient {
 
     private static void saveEncryptedToDownloads(Context context, String rawName, InputStream in, long expectedPlainBytes, byte[] key) throws Exception {
         String fileName = sanitizeFileName(rawName);
-        ContentResolver resolver = context.getContentResolver();
-        ContentValues values = new ContentValues();
-        values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
-        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/NearDoc");
-        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentResolver resolver = context.getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/NearDoc");
+            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
 
-        Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-        if (uri == null) throw new IOException("Could not create Downloads/NearDoc entry.");
+            Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) throw new IOException("Could not create Downloads/NearDoc entry.");
 
-        try (OutputStream out = resolver.openOutputStream(uri)) {
-            if (out == null) throw new IOException("Could not open Downloads output stream.");
-            long receivedPlain = 0;
-            long chunkIndex = 0;
-            while (true) {
-                int frameLen = readIntBE(in);
-                if (frameLen == 0) break;
-                if (frameLen < 28 || frameLen > MAX_FRAME_BYTES) {
-                    throw new IOException("Invalid encrypted frame size: " + frameLen);
-                }
-                byte[] combined = readExact(in, frameLen);
-                byte[] aad = ByteBuffer.allocate(8).putLong(chunkIndex).array();
-                byte[] plain = aesGcmDecrypt(combined, key, aad);
-                chunkIndex++;
-                receivedPlain += plain.length;
-                if (receivedPlain > expectedPlainBytes) {
-                    throw new IOException("Received more bytes than declared.");
-                }
-                out.write(plain);
+            try (OutputStream out = resolver.openOutputStream(uri)) {
+                if (out == null) throw new IOException("Could not open Downloads output stream.");
+                decryptFramesToStream(in, out, expectedPlainBytes, key);
+            } catch (Exception error) {
+                resolver.delete(uri, null, null);
+                throw error;
             }
-            if (receivedPlain != expectedPlainBytes) {
-                throw new IOException("Incomplete encrypted file transfer.");
-            }
-            out.flush();
-        } catch (Exception error) {
-            resolver.delete(uri, null, null);
-            throw error;
+
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            resolver.update(uri, done, null, null);
+            return;
         }
 
-        ContentValues done = new ContentValues();
-        done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-        resolver.update(uri, done, null, null);
+        // Android 8–9 (API 26–28) fallback without requiring legacy storage permissions
+        File baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (baseDir == null) baseDir = context.getFilesDir();
+        File targetDir = new File(baseDir, "NearDoc");
+        if (!targetDir.exists() && !targetDir.mkdirs()) {
+            throw new IOException("Could not create NearDoc downloads directory.");
+        }
+        File targetFile = new File(targetDir, fileName);
+        try (OutputStream out = new BufferedOutputStream(new FileOutputStream(targetFile))) {
+            decryptFramesToStream(in, out, expectedPlainBytes, key);
+        } catch (Exception error) {
+            targetFile.delete();
+            throw error;
+        }
+    }
+
+    private static void decryptFramesToStream(InputStream in, OutputStream out, long expectedPlainBytes, byte[] key) throws Exception {
+        long receivedPlain = 0;
+        long chunkIndex = 0;
+        while (true) {
+            int frameLen = readIntBE(in);
+            if (frameLen == 0) break;
+            if (frameLen < 28 || frameLen > MAX_FRAME_BYTES) {
+                throw new IOException("Invalid encrypted frame size: " + frameLen);
+            }
+            byte[] combined = readExact(in, frameLen);
+            byte[] aad = ByteBuffer.allocate(8).putLong(chunkIndex).array();
+            byte[] plain = aesGcmDecrypt(combined, key, aad);
+            chunkIndex++;
+            receivedPlain += plain.length;
+            if (receivedPlain > expectedPlainBytes) {
+                throw new IOException("Received more bytes than declared.");
+            }
+            out.write(plain);
+        }
+        if (receivedPlain != expectedPlainBytes) {
+            throw new IOException("Incomplete encrypted file transfer.");
+        }
+        out.flush();
     }
 
     // MARK: - Android Keystore Helpers
